@@ -116,6 +116,23 @@ def _nonneg(val, name):
 
 
 def eng_convert_units(args):
+  batch = args.get("batch")
+  if batch is not None:
+    if not isinstance(batch, list) or not batch:
+      raise ValueError(
+          "batch must be a non-empty list of {value, from_unit, to_unit} objects"
+      )
+    results = []
+    for idx, item in enumerate(batch):
+      if not isinstance(item, dict):
+        raise ValueError(
+            f"batch[{idx}] must be an object with value, from_unit, to_unit"
+        )
+      try:
+        results.append(eng_convert_units(item))
+      except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"batch[{idx}]: {exc}") from exc
+    return {"results": results, "count": len(results)}
   value = _fin(args["value"], "value")
   src = str(args["from_unit"]).strip()
   dst = str(args["to_unit"]).strip()
@@ -713,7 +730,10 @@ TOOL_DEFS = [
         "name": "eng_convert_units",
         "description": (
             "Exact SI <-> US Customary dimensional unit conversion with dimension-mismatch rejection; "
-            "temperatures C/K/F are converted as absolute temperatures. Accepted tokens: "
+            "temperatures C/K/F are converted as absolute temperatures. "
+            "Single conversion: pass value + from_unit + to_unit. "
+            "Batch (ONE call for many quantities, saves round trips): pass "
+            "batch=[{value, from_unit, to_unit}, ...] instead. Accepted tokens: "
             + ", ".join(sorted(UNIT_INDEX))
             + "; temperature: C, K, F. No guessing needed: pass one of these exact tokens."
         ),
@@ -723,8 +743,23 @@ TOOL_DEFS = [
                 "value": {"type": "number"},
                 "from_unit": {"type": "string"},
                 "to_unit": {"type": "string"},
+                "batch": {
+                    "type": "array",
+                    "description": (
+                        "Batch mode: list of {value, from_unit, to_unit} objects converted in one call."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "value": {"type": "number"},
+                            "from_unit": {"type": "string"},
+                            "to_unit": {"type": "string"},
+                        },
+                        "required": ["value", "from_unit", "to_unit"],
+                    },
+                },
             },
-            "required": ["value", "from_unit", "to_unit"],
+            "required": [],
         },
     },
     {

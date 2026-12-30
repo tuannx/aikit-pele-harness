@@ -199,6 +199,50 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertEqual(res["rul_frame_8wide"][0], [10000.0] * 8)
     self.assertAlmostEqual(res["reference_scalar"], 0.008333333333333333, places=12)
 
+  def test_convert_units_batch_mode_single_round_trip(self):
+    # Batch mode converts many quantities in ONE tool call (fewer PELE model round trips)
+    # and must produce exactly the same numbers as the single-conversion path.
+    res = pele_calc_mcp.eng_convert_units({"batch": [
+        {"value": 10.0, "from_unit": "kip", "to_unit": "kN"},
+        {"value": 100.0, "from_unit": "C", "to_unit": "F"},
+        {"value": 1.0, "from_unit": "plf", "to_unit": "N/m"},
+    ]})
+    self.assertEqual(res["count"], 3)
+    self.assertEqual(len(res["results"]), 3)
+    self.assertAlmostEqual(res["results"][0]["value"], 44.482216, places=4)
+    self.assertAlmostEqual(res["results"][1]["value"], 212.0, places=6)
+    self.assertEqual(res["results"][1]["dimension"], "temperature")
+    self.assertAlmostEqual(res["results"][2]["value"], 14.593902937206362, places=6)
+    for item, exp in zip(res["results"], ({"value": 10.0, "from_unit": "kip", "to_unit": "kN"},
+                                          {"value": 100.0, "from_unit": "C", "to_unit": "F"},
+                                          {"value": 1.0, "from_unit": "plf", "to_unit": "N/m"})):
+      single = pele_calc_mcp.eng_convert_units(exp)
+      self.assertAlmostEqual(single["value"], item["value"], places=12)
+
+    # Single mode is untouched when batch is absent (batch=None is the same as absent).
+    single = pele_calc_mcp.eng_convert_units({"value": 10.0, "from_unit": "kip", "to_unit": "kN"})
+    self.assertNotIn("results", single)
+    self.assertAlmostEqual(single["value"], 44.482216, places=4)
+
+    # Empty or non-list batch must be rejected (not silently treated as zero conversions).
+    for bad in ([], "kip->kN", {"value": 1.0}):
+      with self.assertRaises(ValueError) as cm:
+        pele_calc_mcp.eng_convert_units({"batch": bad})
+      self.assertIn("non-empty list", str(cm.exception))
+
+    # A bad batch item names its own index and keeps the self-correcting unit hint.
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"batch": ["nope"]})
+    self.assertIn("batch[0] must be an object", str(cm.exception))
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"batch": [
+          {"value": 1.0, "from_unit": "m", "to_unit": "ft"},
+          {"value": 1.0, "from_unit": "kips", "to_unit": "kN"},
+      ]})
+    msg = str(cm.exception)
+    self.assertIn("batch[1]:", msg)
+    self.assertIn("did you mean 'kip'?", msg)
+
   def test_verify_numbers_tool(self):
     res = pele_calc_mcp.eng_verify_numbers({
         "got": {"a": 100.5, "ok": True},
