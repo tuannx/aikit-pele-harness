@@ -51,6 +51,7 @@ MODEL_PRICES = {
     "gemini-3.5-flash-lite": {"input": 0.30, "cached": 0.03, "output": 2.50},
     "deepseek-chat": {"input": 0.28, "cached": 0.028, "output": 0.42},
     "deepseek-reasoner": {"input": 0.28, "cached": 0.028, "output": 0.42},
+    "deepseek-flash": {"input": 0.30, "cached": 0.030, "output": 1.20},
     "deepseek-v4-flash": {"input": 0.30, "cached": 0.030, "output": 1.20},
     "deepseek-v4-pro": {"input": 1.32, "cached": 0.132, "output": 3.96},
 }

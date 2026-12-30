@@ -94,17 +94,17 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       f"Top surviving verify.py mutants:\n{surv_lines}\n"
       f"Prior discarded attempts (do NOT repeat):\n{prior}\n\n"
       "Instructions:\n"
-      "1. Load /skill:alien-harness-auto-improve and /skill:pit-mutation-testing.\n"
-      "2. Implement ONE small, surgical, verified improvement targeting the highest-ROI gap:\n"
+      "1. Use the `read` tool to inspect the relevant file(s) first, then use `edit` to apply ONE small, surgical improvement:\n"
       "   - If role=conservative-repair: add targeted unit tests in tests/test_verify_formats.py or "
-      "tests/test_verify_paths.py to kill surviving verify.py mutants (do NOT add new test files that "
+      "tests/test_verify_paths.py to kill the surviving verify.py mutants listed above (do NOT add new test files that "
       "increase local_session.py fan-in).\n"
       "   - If role=independent-exploration: improve serve.py tool guidance/pacing or tools/pele_calc_mcp.py "
       "accuracy/ergonomics to reduce PELE model calls while preserving 100% score.\n"
       "   - If role=adversarial-audit: fix edge-case bugs in verify.py or tools/pele_calc_mcp.py with regression tests.\n"
-      "3. Run unittest and ruff check to confirm 0 errors.\n"
-      "4. NEVER edit taskbridge.py, .arcade-attest/decision-record.json, or published competition results/.\n"
-      "5. Reply concisely with what changed and the exact test result."
+      "2. Use `bash` to run `.venv/bin/python -m unittest tests/test_verify_paths.py tests/test_verify_formats.py` "
+      "(or `python3 -m unittest ...`) and confirm 0 errors.\n"
+      "3. NEVER edit taskbridge.py, .arcade-attest/decision-record.json, or published competition results/.\n"
+      "4. You MUST actually modify at least one file with `edit` before finishing. Reply concisely with what changed."
   )
 
 
@@ -205,7 +205,25 @@ def main(argv=None):
 
   print(f"[pele-loop] measuring baseline (rounds={rounds}, model={args.model}, live_bench={args.live_bench}, max_spend=${args.max_spend_usd:.2f})", flush=True)
   baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks)
-  print(f"[pele-loop] baseline: gate_ok={baseline['gate_ok']} py_pit={baseline['py_pit_bps']}bps (survived={baseline['py_pit_survived']})", flush=True)
+  live_base = baseline.get("live_pele")
+  live_str = (
+      f" live_pele=mean:{live_base['mean_score']} calls:{live_base['total_calls']} cost:${live_base['total_cost_usd']:.6f}"
+      if live_base else ""
+  )
+  print(f"[pele-loop] baseline: gate_ok={baseline['gate_ok']} py_pit={baseline['py_pit_bps']}bps (survived={baseline['py_pit_survived']}){live_str}", flush=True)
+  if live_base:
+    for row in live_base.get("rows") or []:
+      print(f"[pele-loop]   task={row['task']}: score={row['score']} calls={row['calls']} cost=${row['cost_usd']:.6f} rc={row['rc']}", flush=True)
+  with open(ledger_path, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps({
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "round": 0,
+        "role": "baseline",
+        "gate_ok": baseline["gate_ok"],
+        "py_pit_bps": baseline["py_pit_bps"],
+        "py_pit_survived": baseline["py_pit_survived"],
+        "live_pele": live_base,
+    }) + "\n")
   if not baseline["gate_ok"]:
     print("[pele-loop] ERROR: baseline pre_push_gate failed; refusing to evolve from red baseline", file=sys.stderr)
     return 1
@@ -260,6 +278,8 @@ def main(argv=None):
     decision_keep = False
     reason = ""
     changed = []
+    agent_reply = ""
+    agent_tools = 0
     try:
       prompt = build_hypothesis_prompt(role, r_idx, baseline, failed_notes)
       with tempfile.TemporaryDirectory(prefix="pele-loop-db-") as db, auto_improve._macos_tls_bridge_if_needed(args.provider, "") as eff_base:
@@ -267,24 +287,37 @@ def main(argv=None):
             auto_improve._alien_harness_bin(), wt_dir, db,
             args.provider, args.model, args.api_dialect, eff_base, key_env,
         )
-        subprocess.run(
+        proc = subprocess.run(
             cmd,
             input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
             capture_output=True, text=True, timeout=420,
         )
+        for ln in proc.stdout.splitlines():
+          try:
+            ev = json.loads(ln)
+          except ValueError:
+            continue
+          if ev.get("type") == "tool_execution_start":
+            agent_tools += 1
+          elif ev.get("type") == "message_update":
+            ame = ev.get("assistantMessageEvent") or {}
+            if ame.get("type") == "text_end":
+              agent_reply = str(ame.get("content", ""))[:240]
       diff_names = subprocess.run(["git", "-C", str(wt_dir), "diff", "--name-only"], capture_output=True, text=True)
       changed = [ln.strip() for ln in diff_names.stdout.splitlines() if ln.strip()]
       diff_patch = subprocess.run(["git", "-C", str(wt_dir), "diff"], capture_output=True, text=True).stdout
       taints = auto_improve.check_verifier_taint(changed, diff_patch)
 
+      cand_live = None
       if not changed:
-        decision_keep, reason = False, "agent made no file changes"
+        decision_keep, reason = False, f"agent made no file changes (tools={agent_tools})"
       elif taints:
         decision_keep, reason = False, f"rejected taint: {taints}"
       else:
         cand = measure_worktree(wt_dir, args.live_bench, args.model, tasks)
         cand["taints"] = taints
-        spend_usd += float((cand.get("live_pele") or {}).get("total_cost_usd") or 0.0)
+        cand_live = cand.get("live_pele")
+        spend_usd += float((cand_live or {}).get("total_cost_usd") or 0.0)
         decision_keep, reason = score_candidate(baseline, cand)
         if decision_keep:
           subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], check=True)
@@ -302,10 +335,13 @@ def main(argv=None):
           "role": role,
           "branch": branch,
           "changed_files": changed,
+          "agent_tools": agent_tools,
+          "agent_reply": agent_reply,
           "kept": decision_keep,
           "reason": reason,
           "elapsed_s": round(time.monotonic() - started, 1),
           "py_pit_bps": baseline["py_pit_bps"],
+          "live_pele": cand_live,
           "spend_usd_est": round(spend_usd, 6),
       }
       with open(ledger_path, "a", encoding="utf-8") as lf:
