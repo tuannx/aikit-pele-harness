@@ -1,0 +1,18 @@
+{
+  "project": "Excavation Cantilever Sheet-Pile Shoring with Groundwater & Surcharge",
+  "excavation_depth_H_m": 5.4,
+  "gwt_depth_zw_m": 2.4,
+  "embedment_depth_D_m": 4.2,
+  "soil": {
+    "friction_angle_deg": 32.0,
+    "cohesion_kPa": 0.0,
+    "gamma_moist_kN_m3": 18.5,
+    "gamma_sat_kN_m3": 20.5,
+    "gamma_water_kN_m3": 9.81
+  },
+  "surcharge_q_kPa": 15.0,
+  "criteria": {
+    "min_fs_sliding": 1.5,
+    "allowable_dredge_moment_kNm_per_m": 280.0
+  }
+}

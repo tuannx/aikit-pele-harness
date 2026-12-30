@@ -163,6 +163,32 @@ class PeleCalcMCPTests(unittest.TestCase):
     })
     self.assertTrue(res["all_ok"])
 
+  def test_mep_cooling_mini_and_shoring_mini_graders(self):
+    import tempfile
+
+    for task_name, expected_checks in (("mep-cooling-mini", 17), ("shoring-mini", 14)):
+      mod = _load_grader(task_name)
+      ref = mod.reference()
+      with tempfile.TemporaryDirectory() as wd:
+        out_dir = os.path.join(wd, "output")
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
+          json.dump(ref, fh)
+        with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
+          fh.write(f"# {task_name} Engineering Report\n\n" + ("Verified calculation summary. " * 20))
+        g_ok = mod.grade(wd)
+        self.assertEqual(len(g_ok["checks"]), expected_checks)
+        self.assertEqual(g_ok["score"], 1.0, g_ok)
+
+        bad = dict(ref)
+        first_num = next(k for k, v in bad.items() if isinstance(v, float))
+        bad[first_num] = ref[first_num] * 2.0 + 10.0
+        with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
+          json.dump(bad, fh)
+        g_bad = mod.grade(wd)
+        self.assertFalse(g_bad["checks"][first_num])
+        self.assertLess(g_bad["score"], 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()

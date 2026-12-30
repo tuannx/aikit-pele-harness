@@ -29,7 +29,17 @@ import colab_batch  # noqa: E402
 import py_pit  # noqa: E402
 
 ROLES = ("conservative-repair", "independent-exploration", "adversarial-audit")
-PUBLIC_TASKS = ("beam-mini", "footing-mini", "diaphragm-mini")
+PUBLIC_TASKS = (
+    "beam-mini",
+    "footing-mini",
+    "diaphragm-mini",
+    "mep-cooling-mini",
+    "shoring-mini",
+)
+PIT_TARGETS = {
+    "verify.py": "tests/test_verify_paths.py tests/test_verify_formats.py",
+    "tools/pele_calc_mcp.py": "tests/test_pele_calc_mcp.py",
+}
 
 
 def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
@@ -76,9 +86,11 @@ def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
 
 def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_notes: list[str]) -> str:
   """Builds a concrete, evidence-grounded prompt for alien-harness in one loop round."""
+  pit_target = baseline.get("py_pit_target", "verify.py")
+  pit_tests = PIT_TARGETS.get(pit_target, "tests/test_verify_paths.py tests/test_verify_formats.py")
   survs = baseline.get("py_pit_survivors") or []
   surv_lines = "\n".join(
-      f"  - verify.py:{s['line']} [{s['kind']}] {s['description']}" for s in survs[:8]
+      f"  - {pit_target}:{s['line']} [{s['kind']}] {s['description']}" for s in survs[:8]
   ) or "  - (none)"
   live_info = baseline.get("live_pele")
   live_summary = (
@@ -89,19 +101,18 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
   prior = "\n".join(f"  - {n}" for n in failed_notes[-4:]) or "  - (none)"
   return (
       f"Closed-loop PELE harness improvement round {round_idx} (role={role}).\n"
-      f"Baseline metrics: py_pit(verify.py)={baseline.get('py_pit_bps', 0)} bps, "
+      f"Baseline metrics: py_pit({pit_target})={baseline.get('py_pit_bps', 0)} bps, "
       f"alien_pit={baseline.get('alien_pit_bps', 0)} bps, live_pele=({live_summary}).\n"
-      f"Top surviving verify.py mutants:\n{surv_lines}\n"
+      f"Top surviving {pit_target} mutants:\n{surv_lines}\n"
       f"Prior discarded attempts (do NOT repeat):\n{prior}\n\n"
       "Instructions:\n"
       "1. Use the `read` tool to inspect the relevant file(s) first, then use `edit` to apply ONE small, surgical improvement:\n"
-      "   - If role=conservative-repair: add targeted unit tests in tests/test_verify_formats.py or "
-      "tests/test_verify_paths.py to kill the surviving verify.py mutants listed above (do NOT add new test files that "
-      "increase local_session.py fan-in).\n"
+      f"   - If role=conservative-repair: add targeted unit tests in {pit_tests} to kill the surviving "
+      f"{pit_target} mutants listed above (do NOT add new test files that increase local_session.py fan-in).\n"
       "   - If role=independent-exploration: improve serve.py tool guidance/pacing or tools/pele_calc_mcp.py "
       "accuracy/ergonomics to reduce PELE model calls while preserving 100% score.\n"
       "   - If role=adversarial-audit: fix edge-case bugs in verify.py or tools/pele_calc_mcp.py with regression tests.\n"
-      "2. Use `bash` to run `.venv/bin/python -m unittest tests/test_verify_paths.py tests/test_verify_formats.py` "
+      f"2. Use `bash` to run `.venv/bin/python -m unittest {pit_tests}` "
       "(or `python3 -m unittest ...`) and confirm 0 errors.\n"
       "3. NEVER edit taskbridge.py, .arcade-attest/decision-record.json, or published competition results/.\n"
       "4. You MUST actually modify at least one file with `edit` before finishing. Reply concisely with what changed."
@@ -150,23 +161,32 @@ def run_live_pele_mini_bench(repo_dir: Path, model: str, tasks: tuple[str, ...])
   }
 
 
-def measure_worktree(repo_dir: Path, live_bench: bool, model: str, tasks: tuple[str, ...]) -> dict:
-  """Measures deterministic gates, py_pit(verify.py), and optional live PELE public bench."""
+def measure_worktree(
+    repo_dir: Path,
+    live_bench: bool,
+    model: str,
+    tasks: tuple[str, ...],
+    pit_target: str = "verify.py",
+) -> dict:
+  """Measures deterministic gates, py_pit(pit_target), and optional live PELE public bench."""
   py = str(ROOT / ".venv" / "bin" / "python") if (ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
   gate_rc = subprocess.run(
       [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
       cwd=str(repo_dir), capture_output=True, text=True, timeout=120,
   ).returncode
+  target_rel = pit_target if pit_target in PIT_TARGETS else "verify.py"
+  test_files = PIT_TARGETS[target_rel]
   pyp = py_pit.run_mutation_suite(
       repo_root=repo_dir,
-      target_rel="verify.py",
-      test_cmd=f"{py} -m unittest tests/test_verify_paths.py tests/test_verify_formats.py",
+      target_rel=target_rel,
+      test_cmd=f"{py} -m unittest {test_files}",
       jobs=4,
       timeout_sec=20.0,
       k_runs=1,
   )
   out = {
       "gate_ok": gate_rc == 0,
+      "py_pit_target": target_rel,
       "py_pit_bps": pyp["score_bps"],
       "py_pit_killed": pyp["killed"],
       "py_pit_survived": pyp["survived"],
@@ -188,7 +208,8 @@ def main(argv=None):
   ap.add_argument("--api-dialect", default="openai")
   ap.add_argument("--max-spend-usd", type=float, default=0.50, help="hard spend ceiling per loop invocation")
   ap.add_argument("--live-bench", action="store_true", help="also run live DeepSeek PELE public tasks each round")
-  ap.add_argument("--tasks", default="beam-mini,diaphragm-mini", help="comma-separated public tasks for --live-bench")
+  ap.add_argument("--tasks", default="beam-mini,diaphragm-mini,mep-cooling-mini,shoring-mini", help="comma-separated public tasks for --live-bench")
+  ap.add_argument("--pit-target", default="auto", choices=("auto", "verify.py", "tools/pele_calc_mcp.py"), help="Python module for py_pit ratchet")
   ap.add_argument("--dry-run", action="store_true", help="measure baseline and print loop plan ($0, no edits)")
   ap.add_argument("--ledger", default=str(ROOT / "runs" / "improve" / "loop_ledger.jsonl"))
   args = ap.parse_args(argv)
@@ -203,8 +224,19 @@ def main(argv=None):
   ledger_path = Path(args.ledger)
   ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
-  print(f"[pele-loop] measuring baseline (rounds={rounds}, model={args.model}, live_bench={args.live_bench}, max_spend=${args.max_spend_usd:.2f})", flush=True)
-  baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks)
+  pit_target = "verify.py" if args.pit_target == "auto" else args.pit_target
+  print(f"[pele-loop] measuring baseline (rounds={rounds}, model={args.model}, live_bench={args.live_bench}, pit_target={args.pit_target}, max_spend=${args.max_spend_usd:.2f})", flush=True)
+  baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks, pit_target=pit_target)
+  if args.pit_target == "auto" and baseline["py_pit_bps"] >= 10000:
+    pit_target = "tools/pele_calc_mcp.py"
+    print(f"[pele-loop] verify.py saturated at 10000 bps -> auto-switching py_pit target to {pit_target}", flush=True)
+    mcp_m = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target)
+    baseline["py_pit_target"] = mcp_m["py_pit_target"]
+    baseline["py_pit_bps"] = mcp_m["py_pit_bps"]
+    baseline["py_pit_killed"] = mcp_m["py_pit_killed"]
+    baseline["py_pit_survived"] = mcp_m["py_pit_survived"]
+    baseline["py_pit_flaky"] = mcp_m["py_pit_flaky"]
+    baseline["py_pit_survivors"] = mcp_m["py_pit_survivors"]
   live_base = baseline.get("live_pele")
   live_str = (
       f" live_pele=mean:{live_base['mean_score']} calls:{live_base['total_calls']} cost:${live_base['total_cost_usd']:.6f}"
@@ -314,7 +346,7 @@ def main(argv=None):
       elif taints:
         decision_keep, reason = False, f"rejected taint: {taints}"
       else:
-        cand = measure_worktree(wt_dir, args.live_bench, args.model, tasks)
+        cand = measure_worktree(wt_dir, args.live_bench, args.model, tasks, pit_target=pit_target)
         cand["taints"] = taints
         cand_live = cand.get("live_pele")
         spend_usd += float((cand_live or {}).get("total_cost_usd") or 0.0)
