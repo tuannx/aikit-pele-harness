@@ -78,13 +78,30 @@ def spec_from_instruction(text: str, workdir: str) -> dict:
 
 
 CHECK_PY = r'''
-import json, os, sys, zipfile, xml.etree.ElementTree as ET
+import ast, json, math, os, sys, zipfile, xml.etree.ElementTree as ET
 spec = json.loads(sys.argv[1]); out = {"files": {}, "dirs": {}}
 ooxml = {
     ".xlsx": ("[Content_Types].xml", "xl/workbook.xml"),
     ".docx": ("[Content_Types].xml", "word/document.xml"),
     ".pptx": ("[Content_Types].xml", "ppt/presentation.xml"),
 }
+xl_errs = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+def bad_json_val(v):
+    if isinstance(v, float) and not math.isfinite(v):
+        return "non-finite float"
+    if isinstance(v, str) and v.strip().upper() in ("TODO", "TBD", "PLACEHOLDER"):
+        return f"placeholder string {v!r}"
+    if isinstance(v, dict):
+        for k, vv in v.items():
+            b = bad_json_val(vv)
+            if b:
+                return f"{k}: {b}"
+    elif isinstance(v, list):
+        for i, vv in enumerate(v):
+            b = bad_json_val(vv)
+            if b:
+                return f"[{i}]: {b}"
+    return ""
 for f in spec["files"]:
     r = {"exists": os.path.isfile(f)}
     if r["exists"]:
@@ -108,9 +125,40 @@ for f in spec["files"]:
                         for name in ooxml.get(os.path.splitext(f)[1].lower(), ()):
                             if name in names:
                                 ET.fromstring(z.read(name))
+                        if f.endswith(".xlsx"):
+                            found_errs = []
+                            for wn in names:
+                                if wn.startswith("xl/worksheets/") and wn.endswith(".xml"):
+                                    root = ET.fromstring(z.read(wn))
+                                    for el in root.iter():
+                                        if el.tag.endswith("}v") or el.tag == "v":
+                                            tv = (el.text or "").strip()
+                                            if tv in xl_errs:
+                                                found_errs.append(f"{os.path.basename(wn)}:{tv}")
+                                                if len(found_errs) >= 6:
+                                                    break
+                                if len(found_errs) >= 6:
+                                    break
+                            if found_errs:
+                                r["xlsx_formula_errors"] = found_errs
                     r["xml_ok"] = True
                 except Exception as e:
                     r["xml_ok"] = False; r["xml_error"] = str(e)[:200]
+        elif f.endswith(".json") and r["size"] > 0 and r["size"] <= 2000000:
+            try:
+                parsed = json.loads(open(f, encoding="utf-8").read())
+                r["json_ok"] = True
+                bad = bad_json_val(parsed)
+                if bad:
+                    r["json_bad_val"] = bad
+            except Exception as e:
+                r["json_ok"] = False; r["json_error"] = str(e)[:200]
+        elif f.endswith(".py") and r["size"] > 0 and r["size"] <= 2000000:
+            try:
+                ast.parse(open(f, encoding="utf-8").read(), filename=f)
+                r["py_ok"] = True
+            except SyntaxError as e:
+                r["py_ok"] = False; r["py_error"] = f"line {e.lineno}: {e.msg}"[:200]
     out["files"][f] = r
 for d in spec["dirs"]:
     n = 0
@@ -170,10 +218,29 @@ async def check(session, spec: dict) -> list[str]:
           f"`{f}` has malformed XML: {r.get('xml_error', 'parse error')}"
       )
       continue
+    if f.endswith(".xlsx") and r.get("xlsx_formula_errors"):
+      gaps.append(
+          f"`{f}` has Excel formula errors: {', '.join(r['xlsx_formula_errors'])}"
+      )
+      continue
+    if f.endswith(".json") and r.get("json_ok") is False:
+      gaps.append(
+          f"`{f}` is not valid JSON: {r.get('json_error', 'parse error')}"
+      )
+      continue
+    if f.endswith(".json") and r.get("json_bad_val"):
+      gaps.append(f"`{f}` contains invalid value ({r['json_bad_val']})")
+      continue
+    if f.endswith(".py") and r.get("py_ok") is False:
+      gaps.append(f"`{f}` has Python syntax error: {r.get('py_error', 'syntax error')}")
+      continue
     if f.endswith(".zip") and "members" in r:
       want = [m for m in spec["members"] if not m.endswith(".zip")]
       missing = [m for m in want if m not in r["members"]]
-      if missing and len(missing) < len(want) + 1:
+      # `missing` is a filtered subset of `want`, so len(missing) <= len(want)
+      # always holds. A "< len(want) + 1" bound here is a tautology (dead code,
+      # and an equivalent-mutant site under PIT); `if missing` is the real test.
+      if missing:
         gaps.append(f"`{f}` lacks files the task names: {', '.join(missing[:12])}")
       if r.get("empty_members"):
         gaps.append(f"`{f}` holds empty files: {', '.join(r['empty_members'][:8])}")

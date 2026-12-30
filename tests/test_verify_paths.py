@@ -95,6 +95,41 @@ class PathEquivalenceNotBasename(unittest.TestCase):
     spec = verify.spec_from_instruction(text, "/filesystem")
     self.assertEqual(spec["files"], ["/filesystem/output/submission.zip"])
 
+  def test_outdir_member_dedup_read_skip_and_fallback_dir(self):
+    # Explicit under `output/` directory + bold/backtick member names + read input skip + dedup
+    text = (
+        "Read `input.csv` first. Write all deliverables under `output/`.\n"
+        "Include `report.md`, `report.md`, and **summary.json** inside the bundle."
+    )
+    spec = verify.spec_from_instruction(text, "/work")
+    self.assertEqual(spec["files"], [])
+    self.assertEqual(spec["dirs"], ["/work/output/"])
+    self.assertIn("report.md", spec["members"])
+    self.assertIn("summary.json", spec["members"])
+    self.assertNotIn("input.csv", spec["members"])
+    self.assertEqual(spec["members"].count("report.md"), 1)
+
+    # Member name already matching an explicit file path is excluded from members
+    text2 = "Write `output/report.md` and mention `report.md` and `extra.csv`."
+    spec2 = verify.spec_from_instruction(text2, "/work")
+    self.assertEqual(spec2["files"], ["/work/output/report.md"])
+    self.assertEqual(spec2["dirs"], [])
+    self.assertEqual(spec2["members"], ["extra.csv"])
+
+    # Fallback when instruction mentions output/ without explicit file or under `output/`
+    spec3 = verify.spec_from_instruction("Place everything in output/ when done.", "/work")
+    self.assertEqual(spec3["files"], [])
+    self.assertEqual(spec3["dirs"], ["/work/output/"])
+
+  def test_gap_and_checkpoint_messages(self):
+    gm = verify.gap_message(["`a.json` is missing"], 5)
+    self.assertIn("Result check before finishing", gm)
+    self.assertIn("`a.json` is missing", gm)
+    self.assertIn("5 model calls left", gm)
+    cm = verify.checkpoint_message(["`b.md` is empty"], 12, 20)
+    self.assertIn("Budget checkpoint: 12 of 20", cm)
+    self.assertIn("`b.md` is empty", cm)
+
 
 if __name__ == "__main__":
   unittest.main()

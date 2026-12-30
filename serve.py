@@ -34,12 +34,20 @@ import time
 import verify
 
 MODEL = os.environ["MODEL_NAME"]
+IS_DEEPSEEK = "deepseek" in MODEL.lower()
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
+# DeepSeek's OpenAI-compatible chat endpoint rejects reasoning_effort unless
+# explicitly enabled via SEND_REASONING_EFFORT=1.
+SEND_REASONING_EFFORT = (
+    os.environ.get("SEND_REASONING_EFFORT", "0") == "1"
+    if IS_DEEPSEEK
+    else True
 )
 WRAP_UP_SEC = 240  # ask for the summary this long before the time limit
 WRAP_UP = {
@@ -60,8 +68,13 @@ CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
-# lower it for a small context window
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+# lower it for a small context window (deepseek-chat caps max_tokens at 8192)
+_DEFAULT_MAX_OUT = (
+    "8192"
+    if IS_DEEPSEEK and "reasoner" not in MODEL.lower() and "v4" not in MODEL.lower()
+    else "32000"
+)
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", _DEFAULT_MAX_OUT))
 # Claude caches a prompt prefix only when marked with cache_control. Each call
 # marks the system prompt and the latest message (using 2 of Claude's 4 cache
 # breakpoints) so each turn reads the prior conversation from cache. Other
@@ -103,7 +116,8 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
-code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
+code, not by hand; verify dimensional units (SI/US) and cross-check governing numbers with an independent equation or \
+balance check. Write each deliverable exactly where and in the format the task asks, then open it again to check \
 it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
 results.{mcp}"""
 
@@ -961,6 +975,7 @@ async def solve(session):
     spec = verify.spec_from_instruction(session.instruction, session.workdir)
     calls, rounds, checkpointed, last_prompt = 0, 0, False, 4000
     extra_granted = False  # VERIFY_EXTRA unlocks only after the verifier finds a gap
+    recent_calls = []  # doom-loop guard: (tool_name, args_json) signatures
     await session.log(
         f"verify={VERIFY} budget={MAX_CALLS}+{VERIFY_EXTRA if VERIFY else 0}"
         f" files={len(spec['files'])} dirs={len(spec['dirs'])}"
@@ -1006,16 +1021,18 @@ async def solve(session):
       timeout = None
       if left is not None:
         timeout = max(0.05, left) if wrap_up else max(1.0, left - WRAP_UP_SEC)
+      req_kwargs = {
+          "model": MODEL,
+          "messages": marked(messages),
+          "tools": tools,
+          "tool_choice": "none" if wrap_up else "auto",
+          "max_completion_tokens": MAX_OUTPUT_TOKENS,
+      }
+      if SEND_REASONING_EFFORT:
+        req_kwargs["reasoning_effort"] = EFFORT
       try:  # a call still running when the wrap-up starts is stopped
         reply = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=MODEL,
-                messages=marked(messages),
-                tools=tools,
-                tool_choice="none" if wrap_up else "auto",
-                reasoning_effort=EFFORT,
-                max_completion_tokens=MAX_OUTPUT_TOKENS,
-            ),
+            client.chat.completions.create(**req_kwargs),
             timeout,
         )
       except asyncio.TimeoutError:
@@ -1048,11 +1065,16 @@ async def solve(session):
         last_prompt = (reply.usage.prompt_tokens or 0) + 2000
         _sent.append((time.time(), reply.usage.prompt_tokens or 0))
         details = getattr(reply.usage, "prompt_tokens_details", None)
+        cached_tok = (
+            getattr(details, "cached_tokens", None)
+            or getattr(reply.usage, "prompt_cache_hit_tokens", 0)
+            or 0
+        )
         await session.usage(
             MODEL,
             reply.usage.prompt_tokens,
             reply.usage.completion_tokens,
-            getattr(details, "cached_tokens", 0) or 0,
+            cached_tok,
         )
       message, cut = (
           reply.choices[0].message,
@@ -1099,6 +1121,15 @@ async def solve(session):
             f"{call['function']['name']} {call['function']['arguments'][:200]}"
         )
         content = await run_tool(session, call["function"], gateway)
+        sig = (call["function"]["name"], call["function"]["arguments"])
+        recent_calls.append(sig)
+        if len(recent_calls) > 6:
+          recent_calls.pop(0)
+        if len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
+          content += (
+              "\n[loop guard: identical tool call repeated 3 times; "
+              "change inputs, inspect files, or switch approach instead of repeating]"
+          )
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": content}
         )

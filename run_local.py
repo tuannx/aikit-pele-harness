@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 GEMINI_OPENAI = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEEPSEEK_OPENAI = "https://api.deepseek.com/v1"
 
 
 def parse_mcp_server(text):
@@ -48,15 +49,42 @@ def mcp_servers_from_env(raw):
   return data
 
 
+def resolve_provider_defaults(provider, model, base_url, min_interval, env=None):
+  """Resolves (key, model, base_url, min_interval) across DeepSeek, Gemini, and OpenAI."""
+  env = os.environ if env is None else env
+  use_deepseek = (
+      provider == "deepseek"
+      or (
+          provider == "auto"
+          and bool(env.get("DEEPSEEK_API_KEY"))
+          and not env.get("GEMINI_API_KEY")
+      )
+      or (model is not None and "deepseek" in model.lower())
+  )
+  if use_deepseek:
+    key = env.get("DEEPSEEK_API_KEY") or env.get("OPENAI_API_KEY")
+    eff_model = model or env.get("MODEL_NAME") or "deepseek-chat"
+    eff_url = base_url or env.get("OPENAI_BASE_URL") or DEEPSEEK_OPENAI
+    eff_interval = min_interval if min_interval is not None else "0.2"
+    return key, eff_model, eff_url, eff_interval
+  key = env.get("GEMINI_API_KEY") or env.get("OPENAI_API_KEY") or env.get("DEEPSEEK_API_KEY")
+  eff_model = model or env.get("MODEL_NAME") or "gemini-helium"
+  eff_url = base_url or env.get("OPENAI_BASE_URL") or GEMINI_OPENAI
+  eff_interval = min_interval if min_interval is not None else "4.5"
+  return key, eff_model, eff_url, eff_interval
+
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   ap.add_argument("--task", default=os.path.join(HERE, "tasks", "beam-mini"))
-  ap.add_argument("--model", default=os.environ.get("MODEL_NAME", "gemini-helium"))
-  ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL", GEMINI_OPENAI))
+  ap.add_argument("--provider", choices=("auto", "deepseek", "gemini", "openai"), default="auto",
+                  help="LLM provider preset (auto picks DeepSeek when DEEPSEEK_API_KEY is set)")
+  ap.add_argument("--model", default=None)
+  ap.add_argument("--base-url", default=None)
   ap.add_argument("--max-calls", type=int, default=25, help="model-call budget (default 25)")
   ap.add_argument("--no-verify", action="store_true", help="turn the verification layer off (baseline arm)")
   ap.add_argument("--timeout-min", type=float, default=20)
-  ap.add_argument("--min-interval", default="4.5", help="seconds between model calls (free-tier pacing)")
+  ap.add_argument("--min-interval", default=None, help="seconds between model calls (default 0.2 DeepSeek, 4.5 Gemini)")
   ap.add_argument("--keep", action="store_true", help="keep the temp workdir and print its path")
   ap.add_argument("--workdir", help="use this folder instead of a temp one (must not exist)")
   ap.add_argument("--out", help="also write the RESULT JSON to this path")
@@ -72,21 +100,26 @@ def main():
   except ValueError as exc:
     ap.error(str(exc))
 
-  key = os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+  key, eff_model, eff_url, eff_interval = resolve_provider_defaults(
+      args.provider, args.model, args.base_url, args.min_interval)
   if not key:
-    sys.exit("Set GEMINI_API_KEY (your own key; it is never written to disk by this script).")
+    sys.exit(
+        "Set DEEPSEEK_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY "
+        "(your own key; it is never written to disk by this script)."
+    )
 
   # serve.py reads its settings from the environment at import time.
   os.environ.update({
-      "MODEL_NAME": args.model,
-      "OPENAI_BASE_URL": args.base_url,
+      "MODEL_NAME": eff_model,
+      "OPENAI_BASE_URL": eff_url,
       "OPENAI_API_KEY": key,
       "VERIFY": "0" if args.no_verify else "1",
       "MAX_CALLS": str(args.max_calls),
       "VERIFY_EXTRA": os.environ.get("VERIFY_EXTRA", "6"),
       "REASONING_EFFORT": os.environ.get("REASONING_EFFORT", "medium"),
-      "MIN_INTERVAL": str(args.min_interval),
+      "MIN_INTERVAL": str(eff_interval),
   })
+  args.model = eff_model
   import serve  # noqa: E402  (after the environment is set)
   from local_session import LocalSession  # noqa: E402
 

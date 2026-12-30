@@ -1,0 +1,219 @@
+;;; alien/pele_eng_kernel.aln -- Pure-Alien (--caps none) verified physical engineering kernel.
+;;; Deterministic closed-form structural, lateral, geotechnical, MEP, and fire-curve equations
+;;; with strict physical-domain guards and zero external side effects.
+
+(module pele_eng_kernel
+  (export
+    EngRes EngOk EngErr
+    eng-finite-p eng-pos-p eng-nonneg-p
+    eng-rel-err eng-within-tol-p
+    beam-uniform-max-moment beam-uniform-mid-deflection beam-point-mid-deflection
+    beam-bending-stress beam-serviceability-ok-p column-euler-buckling
+    diaphragm-unit-shear diaphragm-chord-force seismic-base-shear stability-fs-ok-p
+    rankine-ka rankine-kp terzaghi-strip-qu elastic-settlement consolidation-nc-settlement
+    reynolds-number darcy-weisbach-headloss sensible-cooling-kw astm-e119-temp-c)
+
+  (import ml.math_pure :as m)
+
+  ;; Self-contained algebraic outcome for deterministic engineering calculations.
+  (data EngRes
+    (EngOk (val f64))
+    (EngErr (msg str)))
+
+  ;; True when x is finite (rejects NaN and +/-Inf).
+  (def eng-finite-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; True when x is strictly positive and finite.
+  (def eng-pos-p ((x f64)) -> bool
+    (and (eng-finite-p x) (f64< 0.0 x)))
+
+  ;; True when x is non-negative and finite.
+  (def eng-nonneg-p ((x f64)) -> bool
+    (and (eng-finite-p x) (not (f64< x 0.0))))
+
+  ;; Absolute value for finite f64 values.
+  (def- abs-f64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Relative error |got - ref| / max(1e-9, |ref|); returns EngErr on non-finite inputs.
+  (def eng-rel-err ((got f64) (ref f64)) -> EngRes
+    (if (not (and (eng-finite-p got) (eng-finite-p ref)))
+      (EngErr "non-finite comparison input")
+      (let* ((a-ref (abs-f64 ref))
+             (denom (if (f64< a-ref 1.0e-9) 1.0e-9 a-ref)))
+        (EngOk (f64/ (abs-f64 (f64- got ref)) denom)))))
+
+  ;; True when |got - ref| <= rel-tol * max(1e-9, |ref|) for finite non-negative rel-tol.
+  (def eng-within-tol-p ((got f64) (ref f64) (rel-tol f64)) -> bool
+    (if (not (eng-nonneg-p rel-tol))
+      nil
+      (match (eng-rel-err got ref)
+        ((EngErr _) nil)
+        ((EngOk err) (not (f64< rel-tol err))))))
+
+  ;; Simply-supported beam maximum bending moment M = w * L^2 / 8 under uniform load w >= 0.
+  (def beam-uniform-max-moment ((w f64) (span-l f64)) -> EngRes
+    (if (not (and (eng-nonneg-p w) (eng-pos-p span-l)))
+      (EngErr "invalid uniform beam load or span")
+      (EngOk (f64/ (f64* w (f64* span-l span-l)) 8.0))))
+
+  ;; Simply-supported beam midpoint deflection delta = 5 * w * L^4 / (384 * E * I).
+  (def beam-uniform-mid-deflection ((w f64) (span-l f64) (e-mod f64) (inertia-i f64)) -> EngRes
+    (if (not (and (eng-nonneg-p w) (eng-pos-p span-l) (eng-pos-p e-mod) (eng-pos-p inertia-i)))
+      (EngErr "invalid uniform beam deflection input")
+      (let* ((l2 (f64* span-l span-l))
+             (l4 (f64* l2 l2))
+             (num (f64* 5.0 (f64* w l4)))
+             (den (f64* 384.0 (f64* e-mod inertia-i))))
+        (EngOk (f64/ num den)))))
+
+  ;; Simply-supported beam midpoint deflection delta = P * L^3 / (48 * E * I).
+  (def beam-point-mid-deflection ((p-load f64) (span-l f64) (e-mod f64) (inertia-i f64)) -> EngRes
+    (if (not (and (eng-nonneg-p p-load) (eng-pos-p span-l) (eng-pos-p e-mod) (eng-pos-p inertia-i)))
+      (EngErr "invalid point-load beam deflection input")
+      (let* ((l3 (f64* span-l (f64* span-l span-l)))
+             (num (f64* p-load l3))
+             (den (f64* 48.0 (f64* e-mod inertia-i))))
+        (EngOk (f64/ num den)))))
+
+  ;; Extreme-fiber bending stress sigma = |M| * c / I.
+  (def beam-bending-stress ((moment-m f64) (dist-c f64) (inertia-i f64)) -> EngRes
+    (if (not (and (eng-finite-p moment-m) (eng-pos-p dist-c) (eng-pos-p inertia-i)))
+      (EngErr "invalid bending stress input")
+      (EngOk (f64/ (f64* (abs-f64 moment-m) dist-c) inertia-i))))
+
+  ;; Serviceability check: |deflection| <= span / ratio (e.g. L/360) in matching length units.
+  (def beam-serviceability-ok-p ((defl f64) (span-l f64) (ratio f64)) -> bool
+    (if (not (and (eng-finite-p defl) (eng-pos-p span-l) (eng-pos-p ratio)))
+      nil
+      (not (f64< (f64/ span-l ratio) (abs-f64 defl)))))
+
+  ;; Euler elastic critical buckling load P_cr = pi^2 * E * I / (K * L)^2.
+  (def column-euler-buckling ((e-mod f64) (inertia-i f64) (k-factor f64) (length-l f64)) -> EngRes
+    (if (not (and (eng-pos-p e-mod) (eng-pos-p inertia-i) (eng-pos-p k-factor) (eng-pos-p length-l)))
+      (EngErr "invalid Euler buckling input")
+      (let* ((kl (f64* k-factor length-l))
+             (pi2 9.869604401089358)
+             (num (f64* pi2 (f64* e-mod inertia-i))))
+        (EngOk (f64/ num (f64* kl kl))))))
+
+  ;; Diaphragm unit shear v = |V| / depth-b.
+  (def diaphragm-unit-shear ((shear-v f64) (depth-b f64)) -> EngRes
+    (if (not (and (eng-finite-p shear-v) (eng-pos-p depth-b)))
+      (EngErr "invalid diaphragm unit shear input")
+      (EngOk (f64/ (abs-f64 shear-v) depth-b))))
+
+  ;; Diaphragm chord force T = C = |M| / depth-b.
+  (def diaphragm-chord-force ((moment-m f64) (depth-b f64)) -> EngRes
+    (if (not (and (eng-finite-p moment-m) (eng-pos-p depth-b)))
+      (EngErr "invalid diaphragm chord input")
+      (EngOk (f64/ (abs-f64 moment-m) depth-b))))
+
+  ;; ASCE 7 equivalent lateral force seismic base shear V = clamp(Cs, cs-min, cs-max) * W.
+  (def seismic-base-shear ((cs f64) (cs-min f64) (cs-max f64) (weight-w f64)) -> EngRes
+    (if (not (and (eng-nonneg-p cs) (eng-nonneg-p cs-min) (eng-pos-p cs-max)
+                  (eng-pos-p weight-w) (not (f64< cs-max cs-min))))
+      (EngErr "invalid seismic base shear input")
+      (let* ((c1 (if (f64< cs cs-min) cs-min cs))
+             (c2 (if (f64< cs-max c1) cs-max c1)))
+        (EngOk (f64* c2 weight-w)))))
+
+  ;; True when capacity / demand >= min-fs (with finite demand > 0 and capacity >= 0).
+  (def stability-fs-ok-p ((capacity f64) (demand f64) (min-fs f64)) -> bool
+    (if (not (and (eng-nonneg-p capacity) (eng-pos-p demand) (eng-pos-p min-fs)))
+      nil
+      (not (f64< (f64/ capacity demand) min-fs))))
+
+  ;; Validate drained friction angle in degrees: 0 <= phi-deg < 60.
+  (def- valid-phi-deg-p ((phi-deg f64)) -> bool
+    (and (eng-nonneg-p phi-deg) (f64< phi-deg 60.0)))
+
+  ;; Convert degrees to radians.
+  (def- deg->rad ((deg f64)) -> f64
+    (f64* deg 0.017453292519943295))
+
+  ;; Rankine active earth pressure coefficient Ka = (1 - sin(phi)) / (1 + sin(phi)).
+  (def rankine-ka ((phi-deg f64)) -> EngRes
+    (if (not (valid-phi-deg-p phi-deg))
+      (EngErr "friction angle out of [0, 60) deg")
+      (let ((s (m/sin (deg->rad phi-deg))))
+        (EngOk (f64/ (f64- 1.0 s) (f64+ 1.0 s))))))
+
+  ;; Rankine passive earth pressure coefficient Kp = (1 + sin(phi)) / (1 - sin(phi)).
+  (def rankine-kp ((phi-deg f64)) -> EngRes
+    (if (not (valid-phi-deg-p phi-deg))
+      (EngErr "friction angle out of [0, 60) deg")
+      (let ((s (m/sin (deg->rad phi-deg))))
+        (EngOk (f64/ (f64+ 1.0 s) (f64- 1.0 s))))))
+
+  ;; Terzaghi/Prandtl strip ultimate bearing capacity q_u = c*Nc + q*Nq + 0.5*gamma*B*Ng.
+  (def terzaghi-strip-qu ((cohesion f64) (surcharge f64) (gamma f64) (width-b f64) (phi-deg f64))
+      -> EngRes
+    (if (not (and (eng-nonneg-p cohesion) (eng-nonneg-p surcharge)
+                  (eng-nonneg-p gamma) (eng-pos-p width-b) (valid-phi-deg-p phi-deg)))
+      (EngErr "invalid bearing capacity input")
+      (let* ((phi (deg->rad phi-deg))
+             (s (m/sin phi))
+             (c (m/cos phi))
+             (tan-phi (f64/ s c))
+             (kp (f64/ (f64+ 1.0 s) (f64- 1.0 s)))
+             (nq (f64* (m/exp (f64* 3.141592653589793 tan-phi)) kp))
+             (nc (if (f64= phi-deg 0.0) 5.141592653589793 (f64/ (f64- nq 1.0) tan-phi)))
+             (ng (f64* 2.0 (f64* (f64+ nq 1.0) tan-phi)))
+             (qu (f64+ (f64* cohesion nc)
+                   (f64+ (f64* surcharge nq)
+                         (f64* 0.5 (f64* gamma (f64* width-b ng)))))))
+        (EngOk qu))))
+
+  ;; Immediate elastic settlement s_e = q * B * (1 - nu^2) * I_s / E_s.
+  (def elastic-settlement ((q-net f64) (width-b f64) (nu f64) (i-s f64) (e-s f64)) -> EngRes
+    (if (not (and (eng-nonneg-p q-net) (eng-pos-p width-b)
+                  (eng-nonneg-p nu) (f64< nu 0.500001)
+                  (eng-pos-p i-s) (eng-pos-p e-s)))
+      (EngErr "invalid elastic settlement input")
+      (let ((num (f64* q-net (f64* width-b (f64* (f64- 1.0 (f64* nu nu)) i-s)))))
+        (EngOk (f64/ num e-s)))))
+
+  ;; 1D normally consolidated primary consolidation settlement:
+  ;; s_c = (Cc * H / (1 + e0)) * log10((sigma0 + dsigma) / sigma0).
+  (def consolidation-nc-settlement ((cc f64) (thickness-h f64) (e0 f64)
+                                    (sigma0 f64) (dsigma f64)) -> EngRes
+    (if (not (and (eng-nonneg-p cc) (eng-pos-p thickness-h) (eng-nonneg-p e0)
+                  (eng-pos-p sigma0) (eng-nonneg-p dsigma)))
+      (EngErr "invalid consolidation settlement input")
+      (let* ((ratio (f64/ (f64+ sigma0 dsigma) sigma0))
+             (log10-r (f64/ (m/log ratio) 2.302585092994046))
+             (factor (f64/ (f64* cc thickness-h) (f64+ 1.0 e0))))
+        (EngOk (f64* factor log10-r)))))
+
+  ;; Pipe flow Reynolds number Re = rho * v * D / mu.
+  (def reynolds-number ((rho f64) (vel f64) (diam f64) (mu f64)) -> EngRes
+    (if (not (and (eng-pos-p rho) (eng-nonneg-p vel) (eng-pos-p diam) (eng-pos-p mu)))
+      (EngErr "invalid Reynolds number input")
+      (EngOk (f64/ (f64* rho (f64* vel diam)) mu))))
+
+  ;; Darcy-Weisbach head loss h_f = f * (L / D) * (v^2 / (2 * g)).
+  (def darcy-weisbach-headloss ((f-darcy f64) (length-l f64) (diam f64) (vel f64)) -> EngRes
+    (if (not (and (eng-nonneg-p f-darcy) (eng-nonneg-p length-l)
+                  (eng-pos-p diam) (eng-nonneg-p vel)))
+      (EngErr "invalid Darcy-Weisbach input")
+      (let* ((ld (f64/ length-l diam))
+             (vh (f64/ (f64* vel vel) 19.6133)))
+        (EngOk (f64* f-darcy (f64* ld vh))))))
+
+  ;; Sensible cooling load Q_kW = m_dot (kg/s) * cp (kJ/kg-K) * delta_T (K).
+  (def sensible-cooling-kw ((m-dot f64) (cp-kj f64) (delta-t f64)) -> EngRes
+    (if (not (and (eng-nonneg-p m-dot) (eng-pos-p cp-kj) (eng-nonneg-p delta-t)))
+      (EngErr "invalid sensible cooling input")
+      (EngOk (f64* m-dot (f64* cp-kj delta-t)))))
+
+  ;; ASTM E119 standard fire time-temperature curve (C) for elapsed time t_hours >= 0.
+  ;; T(t) = T0 + 750 * (1 - exp(-3.79553 * sqrt(t))) + 170.41 * sqrt(t).
+  (def astm-e119-temp-c ((t0-c f64) (t-hours f64)) -> EngRes
+    (if (not (and (eng-finite-p t0-c) (eng-nonneg-p t-hours)))
+      (EngErr "invalid ASTM E119 input")
+      (let* ((st (f64sqrt t-hours))
+             (term1 (f64* 750.0 (f64- 1.0 (m/exp (f64* -3.79553 st)))))
+             (term2 (f64* 170.41 st)))
+        (EngOk (f64+ t0-c (f64+ term1 term2)))))))

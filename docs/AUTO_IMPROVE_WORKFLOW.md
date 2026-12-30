@@ -1,0 +1,84 @@
+# Local Autonomous Self-Improvement Workflow (`alien-harness` × `alienlang/alien` × PELE)
+
+This document describes the local macOS autonomous self-improvement architecture built for
+`aikit-pele-harness`, uniting:
+
+- **`alien-harness` (`v0.8.0+wave2+codegraph`)**: native `< 3 ms` cold-start agent runtime,
+  `/graph audit`, progressive-disclosure `/skills`, fail-closed `.agents/hooks.json`,
+  isolated `.alien-worktrees/`, CoW AlienDB memory, and `/principles verify`.
+- **`alienlang/alien` engineering workflow**: mechanical `.githooks/` pre-commit & pre-push gates
+  (`tools/pre_push_gate.py`), tiered `3 / 2 / 1` path review rules, directory density cap (`<= 50`),
+  Big-O / AST hygiene, secret & competition-data exclusion, and the 5-round empirical short-circuit.
+- **`AIKitLLC/alien-pit` + `tools/py_pit.py` + `tuannx/pit-flaky-mcp`**: deterministic PIT mutation
+  testing (`>= 9000 bps`, `0` unviable on `alien/pele_eng_kernel.aln`; Python AST mutation + K-run
+  stability classification on `verify.py` and Python modules) with zero LLM judge in verdicts.
+- **`tuannx/TTHE` + `tuannx/vACT`**: 3-role fixed-branch proposer topology (`conservative-repair`,
+  `independent-exploration`, `adversarial-audit`) ranked by `I*C/E` and gated by mutation adequacy.
+- **`AIKitLLC/oss-maintainer-agent` + `tony-aikit/herdr-jev`**: `$0` dry-run default, instant kill
+  switch (`~/.pele-improve-kill` or `PELE_IMPROVE_KILL=1`), verifier-taint blocking, rate caps,
+  zero auto-merge to `main`, zero repo secrets, and zero Kaggle submission without owner GO.
+
+## Installed Specialized Skills
+
+Available both globally (`~/.gemini/config/skills/`) and natively inside `alien-harness`
+(`.alien-harness/skills/` via `.alien-harness.sexp`):
+
+1. `engineering-computation-verifier` — SI/US dimensional analysis, dual-method cross-checking,
+   `pele_calc_mcp` & `alien-sci` usage, OOXML/JSON numeric integrity.
+2. `pit-mutation-testing` — `alien-pit >= 9000 bps`, `tools/py_pit.py`, `pit-flaky-mcp` K-run
+   stability classification (`KILLED_CONFIRMED / SURVIVED_CONFIRMED / FLAKY_SUSPECT / BASELINE_FLAKY`).
+3. `structural-geotech-engineering` — Beams, buckling, ASCE 7 seismic/wind diaphragms, chords,
+   Terzaghi/Vesic/Meyerhof bearing capacity, elastic & 1D NC/OC settlement, Rankine shoring.
+4. `mep-fire-site-engineering` — Data hall cooling loads, pipe Darcy-Weisbach hydraulics,
+   ASTM E119 fire-test validation memos, site/landscape/CAD/IFC/OOXML QA.
+5. `alien-harness-auto-improve` — Full local self-improvement orchestration runbook.
+
+## Quick Commands
+
+```bash
+# Install local mechanical pre-commit and pre-push git hooks
+make install-hooks
+
+# Full deterministic check (Pure-Alien --caps none + GC64K + ruff + unittest + notebook + /graph)
+make check
+
+# Pure-Alien PIT mutation gate (>= 9000 bps, 0 unviable)
+make pit
+
+# Python AST mutation gate with K-run stability classification
+make py-pit
+
+# Run deterministic $0 audit + 3-task synthetic public benchmark + TTHE proposal ranking
+bash scripts/run-auto-improve.sh --mode audit
+
+# Dry-run evolution plan ($0)
+bash scripts/run-auto-improve.sh --mode evolve-dry
+
+# Opt-in live LLM evolution via DeepSeek API inside an isolated git worktree
+# Default: --provider deepseek --model deepseek-chat --api-dialect openai (https://api.deepseek.com/v1)
+# Also supports --model deepseek-reasoner and --api-dialect anthropic (https://api.deepseek.com/anthropic/v1/messages)
+DEEPSEEK_API_KEY=... bash scripts/run-auto-improve.sh --mode evolve-live --max-rounds 2
+
+# Run PELE harness directly on public tasks with DeepSeek API + pele_calc_mcp
+DEEPSEEK_API_KEY=... .venv/bin/python run_local.py --provider deepseek --model deepseek-chat \
+  --task tasks/beam-mini \
+  --mcp-server "pele-calc=.venv/bin/python tools/pele_calc_mcp.py"
+
+# Store DEEPSEEK_API_KEY locally outside git (loaded automatically by scripts/run-auto-improve.sh)
+mkdir -p ~/.config/aikit-pele && chmod 700 ~/.config/aikit-pele
+printf 'DEEPSEEK_API_KEY=your_key_here\n' > ~/.config/aikit-pele/deepseek.env && chmod 600 ~/.config/aikit-pele/deepseek.env
+# Or save in macOS Keychain:
+# security add-generic-password -U -a "$USER" -s DEEPSEEK_API_KEY -w
+
+# Install macOS 6-hour launchd schedule (runs evolve-dry at 00:17, 06:17, 12:17, 18:17; pass evolve-live to enable live DeepSeek rounds)
+bash deploy/local/install-local-workflow.sh evolve-dry
+```
+
+## Safety & Truthfulness Policy (`AGENTS.md`)
+
+- Synthetic public tasks (`tasks/beam-mini`, `tasks/footing-mini`, `tasks/diaphragm-mini`) are for
+  local/Colab smoke & regression verification only and are **never** averaged into the verified
+  8-task competition table in `README.md`.
+- Kill switch: `touch ~/.pele-improve-kill` (or `PELE_IMPROVE_KILL=1`) halts scheduled runs cleanly.
+- Verifier taint: candidate diffs that modify `taskbridge.py`, weaken `.arcade-attest/decision-record.json`,
+  add `@unittest.skip`, or lower `PIT_MIN_SCORE` below `9000` are automatically rejected.

@@ -49,6 +49,11 @@ MODEL_PRICES = {
     "gemini-helium": {"input": 1.50, "cached": 0.075, "output": 7.50},
     "gemini-3.8-flash": {"input": 0.75, "cached": 0.075, "output": 3.75},
     "gemini-3.5-flash-lite": {"input": 0.30, "cached": 0.03, "output": 2.50},
+    "deepseek-chat": {"input": 0.28, "cached": 0.028, "output": 0.42},
+    "deepseek-reasoner": {"input": 0.28, "cached": 0.028, "output": 0.42},
+    "deepseek-flash": {"input": 0.30, "cached": 0.030, "output": 1.20},
+    "deepseek-v4-flash": {"input": 0.30, "cached": 0.030, "output": 1.20},
+    "deepseek-v4-pro": {"input": 1.32, "cached": 0.132, "output": 3.96},
 }
 COST_PROXY_NOTE = "hypothetical paid-tier list rates for the chosen model; not money spent"
 
@@ -261,8 +266,8 @@ def run_grid(args):
       verify = "off (baseline)" if trial["arm"] == "b0" else "on (harness)"
       print(f"trial {number}/{len(trials)}: arm={trial['arm']} repeat={trial['repeat']} verify={verify}")
     return 0
-  if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")):
-    print("[batch] ERROR: set GEMINI_API_KEY (or OPENAI_API_KEY) on this machine first", file=sys.stderr)
+  if not (os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+    print("[batch] ERROR: set DEEPSEEK_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY on this machine first", file=sys.stderr)
     return 2
   out_dir = Path(args.out_dir).expanduser().resolve()
   out_dir.mkdir(parents=True, exist_ok=True)
@@ -330,7 +335,8 @@ def remote_command(args):
   now = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
   out_path = Path(args.out).expanduser() if args.out else ROOT / "runs" / f"colab-batch-{now}.json"
   session = args.session or f"pele-batch-{now}"
-  key_name = ("GEMINI_API_KEY" if os.environ.get("GEMINI_API_KEY")
+  key_name = ("DEEPSEEK_API_KEY" if os.environ.get("DEEPSEEK_API_KEY")
+              else "GEMINI_API_KEY" if os.environ.get("GEMINI_API_KEY")
               else "OPENAI_API_KEY" if os.environ.get("OPENAI_API_KEY") else None)
   try:
     done = subprocess.run(

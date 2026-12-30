@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 AI Kit LLC
+"""Offline unit tests for pre_push_gate, hooks_guard, and auto_improve workflow."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import auto_improve  # noqa: E402
+import colab_batch  # noqa: E402
+import pre_push_gate  # noqa: E402
+import run_local  # noqa: E402
+
+
+class WorkflowAndGateTests(unittest.TestCase):
+
+  def test_pre_push_gate_self_test_and_tiers(self):
+    self.assertEqual(pre_push_gate.run_self_test(), 0)
+    self.assertEqual(pre_push_gate.classify_tier(["serve.py", "docs/x.md"])[0], 3)
+    self.assertEqual(pre_push_gate.classify_tier(["alien/pele_eng_kernel.aln"])[0], 2)
+    self.assertEqual(pre_push_gate.classify_tier([".alien-harness/skills/x/SKILL.md"])[0], 1)
+
+  def test_hooks_guard_blocks_taskbridge_and_secrets_and_allows_normal(self):
+    script = os.path.join(ROOT, "tools", "hooks_guard.py")
+    # Block taskbridge.py edit
+    p1 = subprocess.run(
+        [sys.executable, script, "--pre"],
+        input=json.dumps({"tool_name": "edit_file", "tool_input": {"path": "taskbridge.py"}}),
+        capture_output=True, text=True, timeout=10,
+    )
+    self.assertEqual(p1.returncode, 2)
+    # Block secret literal
+    fake_tok = "ghp_" + "A" * 24
+    p2 = subprocess.run(
+        [sys.executable, script, "--pre"],
+        input=json.dumps({"tool_name": "write_file", "tool_input": {"path": "a.py", "content": fake_tok}}),
+        capture_output=True, text=True, timeout=10,
+    )
+    self.assertEqual(p2.returncode, 2)
+    # Allow clean edit
+    p3 = subprocess.run(
+        [sys.executable, script, "--pre"],
+        input=json.dumps({"tool_name": "edit_file", "tool_input": {"path": "verify.py", "new_text": "ok"}}),
+        capture_output=True, text=True, timeout=10,
+    )
+    self.assertEqual(p3.returncode, 0)
+
+  def test_verifier_taint_and_kill_switch(self):
+    taints = auto_improve.check_verifier_taint(
+        ["taskbridge.py", ".arcade-attest/decision-record.json"],
+        "+@unittest.skip('flaky')\n+PIT_MIN_SCORE ?= 7000\n",
+    )
+    self.assertGreaterEqual(len(taints), 4)
+    self.assertEqual(auto_improve.check_verifier_taint(["verify.py"], "+x = 1\n"), [])
+
+    prev = os.environ.get("PELE_IMPROVE_KILL")
+    try:
+      os.environ["PELE_IMPROVE_KILL"] = "1"
+      active, why = auto_improve.kill_switch_active()
+      self.assertTrue(active)
+      self.assertIn("PELE_IMPROVE_KILL", why)
+    finally:
+      if prev is None:
+        os.environ.pop("PELE_IMPROVE_KILL", None)
+      else:
+        os.environ["PELE_IMPROVE_KILL"] = prev
+
+  def test_synthetic_public_benchmark_scores_perfect_offline(self):
+    res = auto_improve.run_synthetic_public_benchmark()
+    self.assertTrue(res["all_perfect"], res)
+    self.assertEqual(res["mean_score"], 1.0)
+    self.assertEqual(set(res["tasks"].keys()), {"beam-mini", "footing-mini", "diaphragm-mini"})
+
+  def test_deepseek_defaults_wire_format_pricing_and_live_cmd(self):
+    # Provider auto-detection chooses DeepSeek when DEEPSEEK_API_KEY is set
+    key, model, url, interval = run_local.resolve_provider_defaults(
+        "auto", None, None, None, env={"DEEPSEEK_API_KEY": "ds-test"},
+    )
+    self.assertEqual((key, model, url, interval), ("ds-test", "deepseek-chat", "https://api.deepseek.com/v1", "0.2"))
+
+    # Preserves Gemini default when GEMINI_API_KEY is set
+    key_g, model_g, url_g, interval_g = run_local.resolve_provider_defaults(
+        "auto", None, None, None, env={"GEMINI_API_KEY": "gm-test"},
+    )
+    self.assertEqual((key_g, model_g, url_g, interval_g), ("gm-test", "gemini-helium", run_local.GEMINI_OPENAI, "4.5"))
+
+    # Pricing proxy for deepseek-chat (0.28/M in, 0.028/M cached, 0.42/M out)
+    cost = colab_batch.cost_proxy({"input": 1_000_000, "cached": 500_000, "output": 1_000_000}, model="deepseek-chat")
+    self.assertAlmostEqual(cost, 0.14 + 0.014 + 0.42, places=6)
+
+    # alien-harness live command wires DeepSeek + pele-calc MCP
+    cmd = auto_improve.build_alien_harness_live_cmd(
+        "/usr/local/bin/alien-harness", Path(ROOT), "/tmp/db",
+        "deepseek", "deepseek-chat", "openai", "", "DEEPSEEK_API_KEY",
+    )
+    self.assertIn("--provider", cmd)
+    self.assertEqual(cmd[cmd.index("--provider") + 1], "deepseek")
+    self.assertEqual(cmd[cmd.index("--model") + 1], "deepseek-chat")
+    self.assertEqual(cmd[cmd.index("--api-key-env") + 1], "DEEPSEEK_API_KEY")
+    self.assertTrue(any("pele-calc=" in c for c in cmd))
+
+    # Mock OpenAI-compatible DeepSeek endpoint verifies max_completion_tokens=8192,
+    # omitted reasoning_effort, and prompt_cache_hit_tokens accounting.
+    captured = []
+
+    class DeepSeekMock(BaseHTTPRequestHandler):
+      def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        captured.append(body)
+        out = {
+            "id": "ds_1", "object": "chat.completion", "created": 0, "model": body.get("model"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520, "prompt_cache_hit_tokens": 400},
+        }
+        raw = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+      def log_message(self, *a):
+        pass
+
+    srv = HTTPServer(("127.0.0.1", 0), DeepSeekMock)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+      with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if k not in ("MODEL_NAME", "GEMINI_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL")}
+        env["DEEPSEEK_API_KEY"] = "ds-mock-key"
+        p = subprocess.run(
+            [
+                sys.executable, os.path.join(ROOT, "run_local.py"),
+                "--provider", "deepseek", "--no-verify",
+                "--task", os.path.join(ROOT, "tasks", "beam-mini"),
+                "--base-url", f"http://127.0.0.1:{srv.server_port}/v1",
+                "--min-interval", "0", "--max-calls", "2",
+                "--workdir", os.path.join(d, "w"),
+            ],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+    finally:
+      srv.shutdown()
+      srv.server_close()
+    self.assertIn("=== RESULT ===", p.stdout, p.stdout[-1000:] + p.stderr[-1000:])
+    res_json = json.loads(p.stdout.split("=== RESULT ===", 1)[1].split("workdir kept", 1)[0])
+    self.assertEqual(res_json["model"], "deepseek-chat")
+    self.assertEqual(res_json["tokens"]["cached"], 400)
+    self.assertEqual(captured[0]["max_completion_tokens"], 8192)
+    self.assertNotIn("reasoning_effort", captured[0])
+
+  def test_pele_improve_loop_keep_discard_and_prompt(self):
+    import pele_improve_loop  # noqa: E402
+    base = {"gate_ok": True, "py_pit_bps": 9000, "live_pele": {"mean_score": 1.0, "total_calls": 18}}
+    # Reject regression
+    ok_reg, _ = pele_improve_loop.score_candidate(base, {"gate_ok": True, "py_pit_bps": 8800})
+    self.assertFalse(ok_reg)
+    # Reject taint
+    ok_t, _ = pele_improve_loop.score_candidate(base, {"gate_ok": True, "py_pit_bps": 9500, "taints": ["taint"]})
+    self.assertFalse(ok_t)
+    # Accept py_pit improvement
+    ok_pit, why = pele_improve_loop.score_candidate(base, {"gate_ok": True, "py_pit_bps": 9375, "py_pit_flaky": 0})
+    self.assertTrue(ok_pit, why)
+    # Accept fewer live PELE calls at score 1.0
+    ok_eff, why2 = pele_improve_loop.score_candidate(
+        base, {"gate_ok": True, "py_pit_bps": 9000, "live_pele": {"mean_score": 1.0, "total_calls": 12}},
+    )
+    self.assertTrue(ok_eff, why2)
+    prompt = pele_improve_loop.build_hypothesis_prompt("conservative-repair", 1, base, ["round 0: no change"])
+    self.assertIn("conservative-repair", prompt)
+    self.assertIn("9000 bps", prompt)
+
+
+if __name__ == "__main__":
+  unittest.main()

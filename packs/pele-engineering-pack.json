@@ -1,0 +1,79 @@
+{
+  "format": 1,
+  "name": "pele-engineering-pack",
+  "description": "Issue #9 verified 8-wide broadcast PELE physical-engineering function pack for rul-mcp-wasm (use eng_rul_broadcast_shim for scalar->8-wide frames).",
+  "functions": [
+    {
+      "name": "beam_midpoint_deflection",
+      "description": "Simply-supported beam midpoint deflection delta=P*L^3/(48*E*I); args: P, L, E, I (8-wide broadcast)",
+      "tags": ["beam", "deflection", "structural", "point-load"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\narena 3 len=8 lane=f64x8\nnode $p = ArenaInput f64x8 a=0\nnode $l = ArenaInput f64x8 a=1\nnode $e = ArenaInput f64x8 a=2\nnode $i = ArenaInput f64x8 a=3\nnode $l2 = Mul f64x8 a=$l b=$l\nnode $l3 = Mul f64x8 a=$l2 b=$l\nnode $num = Mul f64x8 a=$p b=$l3\nnode $ei = Mul f64x8 a=$e b=$i\nnode $c = ConstF64 f64x1 const=48.0\nnode $den = Mul f64x8 a=$ei b=$c\nnode $d = Div f64x8 a=$num b=$den\nnode $s = ReduceSum f64x1 a=$d\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "beam_uniform_deflection",
+      "description": "Simply-supported beam uniform-load midpoint deflection delta=5*w*L^4/(384*E*I); args: w, L, E, I",
+      "tags": ["beam", "deflection", "structural", "udl"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\narena 3 len=8 lane=f64x8\nnode $w = ArenaInput f64x8 a=0\nnode $l = ArenaInput f64x8 a=1\nnode $e = ArenaInput f64x8 a=2\nnode $i = ArenaInput f64x8 a=3\nnode $l2 = Mul f64x8 a=$l b=$l\nnode $l4 = Mul f64x8 a=$l2 b=$l2\nnode $five = ConstF64 f64x1 const=5.0\nnode $wl4 = Mul f64x8 a=$w b=$l4\nnode $num = Mul f64x8 a=$wl4 b=$five\nnode $ei = Mul f64x8 a=$e b=$i\nnode $c = ConstF64 f64x1 const=384.0\nnode $den = Mul f64x8 a=$ei b=$c\nnode $d = Div f64x8 a=$num b=$den\nnode $s = ReduceSum f64x1 a=$d\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "beam_uniform_max_moment",
+      "description": "Simply-supported beam uniform-load max bending moment M=w*L^2/8; args: w, L",
+      "tags": ["beam", "moment", "bending", "structural"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\nnode $w = ArenaInput f64x8 a=0\nnode $l = ArenaInput f64x8 a=1\nnode $l2 = Mul f64x8 a=$l b=$l\nnode $num = Mul f64x8 a=$w b=$l2\nnode $c = ConstF64 f64x1 const=8.0\nnode $m = Div f64x8 a=$num b=$c\nnode $s = ReduceSum f64x1 a=$m\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "beam_bending_stress",
+      "description": "Extreme-fiber bending stress sigma=M*c/I; args: M, c, I",
+      "tags": ["beam", "stress", "bending", "structural"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\nnode $m = ArenaInput f64x8 a=0\nnode $c = ArenaInput f64x8 a=1\nnode $i = ArenaInput f64x8 a=2\nnode $mc = Mul f64x8 a=$m b=$c\nnode $sig = Div f64x8 a=$mc b=$i\nnode $s = ReduceSum f64x1 a=$sig\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "column_euler_buckling",
+      "description": "Euler elastic column buckling load P_cr=pi^2*E*I/(K*L)^2; args: E, I, K, L",
+      "tags": ["column", "buckling", "euler", "structural"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\narena 3 len=8 lane=f64x8\nnode $e = ArenaInput f64x8 a=0\nnode $i = ArenaInput f64x8 a=1\nnode $k = ArenaInput f64x8 a=2\nnode $l = ArenaInput f64x8 a=3\nnode $pi2 = ConstF64 f64x1 const=9.869604401089358\nnode $ei = Mul f64x8 a=$e b=$i\nnode $num = Mul f64x8 a=$ei b=$pi2\nnode $kl = Mul f64x8 a=$k b=$l\nnode $den = Mul f64x8 a=$kl b=$kl\nnode $p = Div f64x8 a=$num b=$den\nnode $s = ReduceSum f64x1 a=$p\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "diaphragm_unit_shear",
+      "description": "Diaphragm unit shear v=V/B; args: V, B",
+      "tags": ["diaphragm", "shear", "wind", "seismic"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $b = ArenaInput f64x8 a=1\nnode $u = Div f64x8 a=$v b=$b\nnode $s = ReduceSum f64x1 a=$u\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "diaphragm_chord_force",
+      "description": "Diaphragm chord tension/compression force T=C=M/B; args: M, B",
+      "tags": ["diaphragm", "chord", "wind", "seismic"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\nnode $m = ArenaInput f64x8 a=0\nnode $b = ArenaInput f64x8 a=1\nnode $f = Div f64x8 a=$m b=$b\nnode $s = ReduceSum f64x1 a=$f\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "seismic_base_shear",
+      "description": "ASCE 7 equivalent lateral force seismic base shear V=Cs*W; args: Cs, W",
+      "tags": ["seismic", "base-shear", "asce7"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\nnode $cs = ArenaInput f64x8 a=0\nnode $w = ArenaInput f64x8 a=1\nnode $v = Mul f64x8 a=$cs b=$w\nnode $s = ReduceSum f64x1 a=$v\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "elastic_settlement",
+      "description": "Footing immediate elastic settlement se=q*B*(1-nu^2)*Is/Es; args: q, B, nu, Is, Es",
+      "tags": ["geotech", "footing", "settlement", "elastic"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\narena 3 len=8 lane=f64x8\narena 4 len=8 lane=f64x8\nnode $q = ArenaInput f64x8 a=0\nnode $b = ArenaInput f64x8 a=1\nnode $nu = ArenaInput f64x8 a=2\nnode $is = ArenaInput f64x8 a=3\nnode $es = ArenaInput f64x8 a=4\nnode $nu2 = Mul f64x8 a=$nu b=$nu\nnode $one = ConstF64 f64x1 const=1.0\nnode $om = Sub f64x8 a=$one b=$nu2\nnode $qb = Mul f64x8 a=$q b=$b\nnode $qbo = Mul f64x8 a=$qb b=$om\nnode $num = Mul f64x8 a=$qbo b=$is\nnode $se = Div f64x8 a=$num b=$es\nnode $s = ReduceSum f64x1 a=$se\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "darcy_weisbach_headloss",
+      "description": "Darcy-Weisbach pipe friction head loss hf=f*(L/D)*(v^2/(2*g)); args: f, L, D, v",
+      "tags": ["mep", "hydraulics", "pipe", "headloss"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\narena 3 len=8 lane=f64x8\nnode $f = ArenaInput f64x8 a=0\nnode $l = ArenaInput f64x8 a=1\nnode $d = ArenaInput f64x8 a=2\nnode $v = ArenaInput f64x8 a=3\nnode $ld = Div f64x8 a=$l b=$d\nnode $v2 = Mul f64x8 a=$v b=$v\nnode $tg = ConstF64 f64x1 const=19.6133\nnode $vh = Div f64x8 a=$v2 b=$tg\nnode $fld = Mul f64x8 a=$f b=$ld\nnode $hf = Mul f64x8 a=$fld b=$vh\nnode $s = ReduceSum f64x1 a=$hf\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "reynolds_number",
+      "description": "Pipe flow Reynolds number Re=rho*v*D/mu; args: rho, v, D, mu",
+      "tags": ["mep", "hydraulics", "reynolds"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\narena 3 len=8 lane=f64x8\nnode $rho = ArenaInput f64x8 a=0\nnode $v = ArenaInput f64x8 a=1\nnode $d = ArenaInput f64x8 a=2\nnode $mu = ArenaInput f64x8 a=3\nnode $rv = Mul f64x8 a=$rho b=$v\nnode $rvd = Mul f64x8 a=$rv b=$d\nnode $re = Div f64x8 a=$rvd b=$mu\nnode $s = ReduceSum f64x1 a=$re\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    },
+    {
+      "name": "sensible_cooling_kw",
+      "description": "Data hall sensible cooling load Q=m_dot*cp*delta_T (kW); args: m_dot, cp, delta_T",
+      "tags": ["mep", "hvac", "cooling", "thermal"],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\narena 2 len=8 lane=f64x8\nnode $m = ArenaInput f64x8 a=0\nnode $cp = ArenaInput f64x8 a=1\nnode $dt = ArenaInput f64x8 a=2\nnode $mcp = Mul f64x8 a=$m b=$cp\nnode $q = Mul f64x8 a=$mcp b=$dt\nnode $s = ReduceSum f64x1 a=$q\nnode $eight = ConstF64 f64x1 const=8.0\nnode $out = Div f64x1 a=$s b=$eight\noutput $out\n"
+    }
+  ]
+}
