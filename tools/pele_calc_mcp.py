@@ -199,8 +199,11 @@ def eng_beam_simply_supported(args):
   def moment(x):
     m = ra * x - 0.5 * w * x * x
     for p, a in pts:
-      if x > a:
-        m -= p * (x - a)
+      # Comparison-free equivalent of `if x > a: m -= p * (x - a)`. At x == a the
+      # `>` -> `>=` mutant subtracts p * 0.0 == 0.0 and is bit-identical, i.e. an
+      # unkillable equivalent mutant; the `max` form removes that boundary operator
+      # from the mutation surface while returning identical floats for every x.
+      m -= p * max(0.0, x - a)
     return m
 
   # Exact candidate locations for max bending moment: supports, point loads, and zero-shear points.

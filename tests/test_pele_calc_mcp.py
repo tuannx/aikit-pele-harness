@@ -109,6 +109,43 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertEqual(got["deflection_ok"], ref["deflection_ok"])
     self.assertTrue(got["dual_method_check"]["verified"])
 
+  def test_beam_point_load_at_load_point_branch_and_analytic_peak(self):
+    # Bit-exact pin of the point-load closed form at x == a. Both branches are the same
+    # formula written in mirrored variables, but (p*b)*a and (p*a)*b differ by one ulp
+    # once x == a, so exact equality kills the `x <= a` -> `x < a` boundary mutant.
+    EI = 200.0 * 1e6 * 5000.0 * 1e-8  # kN*m^2
+    at_load_cases = [
+        (4.0, 1.3, 7.0, 0.0007186725),
+        (4.0, 2.7, 13.0, 0.0013346775),
+        (4.0, 3.1, 7.0, 0.0004540724999999998),
+        (6.0, 1.3, 13.0, 0.002696207222222222),
+        (6.0, 4.9, 25.0, 0.004035013888888886),
+        (7.5, 2.7, 10.0, 0.007464960000000002),
+    ]
+    for L, a, p, expected in at_load_cases:
+      got = pele_calc_mcp._ss_point_deflection_at_x(p, a, L, a, EI)
+      self.assertEqual(
+          got, expected, f"x == a branch value changed for L={L} a={a} p={p}"
+      )
+
+    # Independent analytic peak for one eccentric point load with the peak inside the
+    # [a, L] segment: u* = sqrt((L^2 - a^2)/3), x* = L - u*,
+    # dmax = p*a*(L^2 - a^2)*u* / (9*L*EI). Pins the golden-section refinement bracket
+    # (a collapsed bracket returns a raw grid point ~3e-5 m off the true peak).
+    res = pele_calc_mcp.eng_beam_simply_supported({
+        "span_m": 4.0,
+        "elastic_modulus_GPa": 200.0,
+        "second_moment_of_area_cm4": 5000.0,
+        "point_loads": [{"magnitude_kN": 7.0, "position_m": 1.3}],
+    })
+    self.assertAlmostEqual(res["reaction_left_kN"], 4.725, places=9)
+    self.assertAlmostEqual(res["reaction_right_kN"], 2.275, places=9)
+    self.assertAlmostEqual(res["max_moment_kNm"], 6.1425, places=9)
+    self.assertAlmostEqual(res["max_moment_position_m"], 1.3, places=9)
+    self.assertAlmostEqual(res["max_deflection_position_m"], 1.8159670332158444, places=6)
+    self.assertAlmostEqual(res["max_deflection_mm"], 0.7900193249099986, places=6)
+    self.assertTrue(res["dual_method_check"]["verified"])
+
   def test_geotech_and_settlement_match_footing_mini_reference(self):
     d = json.load(open(os.path.join(ROOT, "tasks", "footing-mini", "data", "footing.json")))
     ref = _load_grader("footing-mini").reference()
