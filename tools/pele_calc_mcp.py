@@ -79,6 +79,20 @@ UNIT_INDEX = {
     for unit, factor in table.items()
 }
 
+TEMPERATURE_UNITS = ("C", "K", "F")
+VALID_UNIT_TOKENS = sorted(UNIT_INDEX) + list(TEMPERATURE_UNITS)
+
+
+def _unknown_unit_error(tok):
+  """Actionable ValueError naming valid unit tokens (one round trip to recover)."""
+  want = tok.lower().rstrip("s")
+  near = [u for u in VALID_UNIT_TOKENS if u.lower().rstrip("s") == want]
+  hint = f"did you mean {near[0]!r}? " if near else ""
+  return ValueError(
+      f"unknown unit {tok!r}; {hint}"
+      f"valid units: {', '.join(VALID_UNIT_TOKENS)}"
+  )
+
 
 def _fin(val, name):
   x = float(val)
@@ -105,18 +119,21 @@ def eng_convert_units(args):
   value = _fin(args["value"], "value")
   src = str(args["from_unit"]).strip()
   dst = str(args["to_unit"]).strip()
-  if src in ("C", "K", "F") and dst in ("C", "K", "F"):
+  if src in TEMPERATURE_UNITS and dst in TEMPERATURE_UNITS:
     k = value + 273.15 if src == "C" else (value if src == "K" else (value - 32.0) * 5.0 / 9.0 + 273.15)
     out = k - 273.15 if dst == "C" else (k if dst == "K" else (k - 273.15) * 9.0 / 5.0 + 32.0)
     return {"value": out, "dimension": "temperature", "from_unit": src, "to_unit": dst}
   if src not in UNIT_INDEX:
-    raise ValueError(f"unknown unit {src!r}")
+    raise _unknown_unit_error(src)
   if dst not in UNIT_INDEX:
-    raise ValueError(f"unknown unit {dst!r}")
+    raise _unknown_unit_error(dst)
   d1, f1 = UNIT_INDEX[src]
   d2, f2 = UNIT_INDEX[dst]
   if d1 != d2:
-    raise ValueError(f"dimension mismatch: {src} ({d1}) vs {dst} ({d2})")
+    raise ValueError(
+        f"dimension mismatch: {src} ({d1}) vs {dst} ({d2}); "
+        f"units compatible with {src}: {', '.join(sorted(UNIT_GROUPS[d1]))}"
+    )
   return {
       "value": value * f1 / f2,
       "dimension": d1,
@@ -694,7 +711,12 @@ HANDLERS = {
 TOOL_DEFS = [
     {
         "name": "eng_convert_units",
-        "description": "Exact SI <-> US Customary dimensional unit conversion with dimension-mismatch rejection.",
+        "description": (
+            "Exact SI <-> US Customary dimensional unit conversion with dimension-mismatch rejection; "
+            "temperatures C/K/F are converted as absolute temperatures. Accepted tokens: "
+            + ", ".join(sorted(UNIT_INDEX))
+            + "; temperature: C, K, F. No guessing needed: pass one of these exact tokens."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

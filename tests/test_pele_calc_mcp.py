@@ -207,6 +207,33 @@ class PeleCalcMCPTests(unittest.TestCase):
     })
     self.assertTrue(res["all_ok"])
 
+  def test_unit_errors_are_self_correcting(self):
+    # Ergonomic guidance: a bad token names the fix so one round trip suffices.
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": "kips", "to_unit": "kN"})
+    msg = str(cm.exception)
+    self.assertIn("unknown unit 'kips'", msg)
+    self.assertIn("did you mean 'kip'?", msg)
+    self.assertIn("valid units:", msg)
+
+    with self.assertRaises(ValueError) as cm2:
+      pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": "m", "to_unit": "zzz"})
+    msg2 = str(cm2.exception)
+    self.assertIn("unknown unit 'zzz'", msg2)
+    self.assertNotIn("did you mean", msg2)
+
+    with self.assertRaises(ValueError) as cm3:
+      pele_calc_mcp.eng_convert_units({"value": 5.0, "from_unit": "m", "to_unit": "kN"})
+    msg3 = str(cm3.exception)
+    self.assertIn("dimension mismatch: m (length) vs kN (force)", msg3)
+    self.assertIn("units compatible with m:", msg3)
+    self.assertIn("ft", msg3)
+
+    # Temperature tokens stay absolute-converted, not treated as unknown.
+    k2c = pele_calc_mcp.eng_convert_units({"value": 273.15, "from_unit": "K", "to_unit": "C"})
+    self.assertAlmostEqual(k2c["value"], 0.0, places=9)
+    self.assertEqual(k2c["dimension"], "temperature")
+
   def test_mep_cooling_mini_and_shoring_mini_graders(self):
     import tempfile
 
