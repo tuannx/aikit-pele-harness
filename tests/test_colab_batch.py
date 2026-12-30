@@ -42,6 +42,39 @@ class ColabBatchTests(unittest.TestCase):
             colab_batch.cost_proxy({"input": 1_000_000, "cached": 1_000_000, "output": 0}),
             0.075)
 
+    def test_cost_proxy_rejects_bad_tokens_or_unknown_model(self):
+        # guards `if not isinstance(tokens, dict) or price is None: return None`
+        self.assertIsNone(colab_batch.cost_proxy({"input": 10}, "no-such-model"))
+        self.assertIsNone(colab_batch.cost_proxy("not-a-dict"))
+        self.assertIsNone(colab_batch.cost_proxy(None, "gemini-helium"))
+        self.assertIsNone(colab_batch.cost_proxy({"input": "abc"}))
+
+    def test_cost_proxy_missing_and_zero_token_keys_contribute_nothing(self):
+        # every token bucket defaults to 0 (not 1) when absent or exactly zero
+        self.assertEqual(colab_batch.cost_proxy({"output": 1_000_000}), 7.5)
+        self.assertEqual(
+            colab_batch.cost_proxy({"input": 0, "output": 1_000_000}), 7.5)
+        self.assertEqual(colab_batch.cost_proxy({"input": 1_000_000}), 1.5)
+        self.assertEqual(
+            colab_batch.cost_proxy({"input": 1_000_000, "output": 0}), 1.5)
+        self.assertEqual(colab_batch.cost_proxy({"input": 2_000_000}), 3.0)
+        self.assertEqual(
+            colab_batch.cost_proxy({"input": 2_000_000, "cached": 0}), 3.0)
+        self.assertEqual(colab_batch.cost_proxy({}), 0.0)
+
+    def test_summarize_token_totals_start_at_zero_without_token_dicts(self):
+        rows = [{"arm": "b0", "score": 0.5, "wall_s": 2.0},
+                {"arm": "b0", "score": None, "wall_s": None}]
+        summary = colab_batch.summarize(rows)
+        b0 = summary["per_arm"]["b0"]
+        self.assertEqual(b0["total_tokens"],
+                         {"input": 0, "cached": 0, "output": 0, "calls": 0})
+        self.assertEqual(b0["n"], 2)
+        self.assertEqual(b0["n_scored"], 1)
+        self.assertEqual(b0["mean_score"], 0.5)
+        self.assertIsNone(b0["cost_proxy_usd"])
+        self.assertNotIn("delta_v1_minus_b0", summary)
+
     def test_summarize_mean_delta_errors_and_cost_proxy(self):
         rows = [
             {"arm": "b0", "score": 0.2, "tokens": {"input": 1000, "cached": 0, "output": 100, "calls": 2}, "wall_s": 10.0},
