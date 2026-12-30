@@ -35,11 +35,16 @@ bash scripts/run-auto-improve.sh --mode audit
 # 2. Dry-run 3-role TTHE proposal cycle inside an isolated git worktree ($0)
 bash scripts/run-auto-improve.sh --mode evolve-dry
 
-# 3. Live free-tier LLM evolution cycle (opt-in; requires GEMINI_API_KEY or OPENAI_API_KEY)
-GEMINI_API_KEY=... bash scripts/run-auto-improve.sh --mode evolve-live --max-rounds 2
+# 3. Live DeepSeek API evolution cycle (opt-in; attaches pele-calc + pit-flaky MCP servers in isolated worktree)
+DEEPSEEK_API_KEY=... bash scripts/run-auto-improve.sh --mode evolve-live --max-rounds 2
+# Supports --model deepseek-chat (default) or deepseek-reasoner, and --api-dialect openai|anthropic
 
-# 4. Install macOS launchd 6-hour local audit/improve schedule (runs dry-run audit by default)
-bash deploy/local/install-local-workflow.sh
+# 4. Run PELE harness directly on synthetic tasks using DeepSeek API + pele_calc_mcp
+DEEPSEEK_API_KEY=... .venv/bin/python run_local.py --provider deepseek --model deepseek-chat \
+  --task tasks/beam-mini --mcp-server "pele-calc=.venv/bin/python tools/pele_calc_mcp.py"
+
+# 5. Install macOS launchd 6-hour local audit/improve schedule (evolve-dry by default; pass evolve-live when key is in ~/.config/aikit-pele/deepseek.env or Keychain)
+bash deploy/local/install-local-workflow.sh evolve-dry
 ```
 
 ## Stop & Escalation Rules

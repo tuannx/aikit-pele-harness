@@ -5,12 +5,19 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import auto_improve  # noqa: E402
+import colab_batch  # noqa: E402
 import pre_push_gate  # noqa: E402
+import run_local  # noqa: E402
 
 
 class WorkflowAndGateTests(unittest.TestCase):
@@ -71,6 +78,84 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertTrue(res["all_perfect"], res)
     self.assertEqual(res["mean_score"], 1.0)
     self.assertEqual(set(res["tasks"].keys()), {"beam-mini", "footing-mini", "diaphragm-mini"})
+
+  def test_deepseek_defaults_wire_format_pricing_and_live_cmd(self):
+    # Provider auto-detection chooses DeepSeek when DEEPSEEK_API_KEY is set
+    key, model, url, interval = run_local.resolve_provider_defaults(
+        "auto", None, None, None, env={"DEEPSEEK_API_KEY": "ds-test"},
+    )
+    self.assertEqual((key, model, url, interval), ("ds-test", "deepseek-chat", "https://api.deepseek.com/v1", "0.2"))
+
+    # Preserves Gemini default when GEMINI_API_KEY is set
+    key_g, model_g, url_g, interval_g = run_local.resolve_provider_defaults(
+        "auto", None, None, None, env={"GEMINI_API_KEY": "gm-test"},
+    )
+    self.assertEqual((key_g, model_g, url_g, interval_g), ("gm-test", "gemini-helium", run_local.GEMINI_OPENAI, "4.5"))
+
+    # Pricing proxy for deepseek-chat (0.28/M in, 0.028/M cached, 0.42/M out)
+    cost = colab_batch.cost_proxy({"input": 1_000_000, "cached": 500_000, "output": 1_000_000}, model="deepseek-chat")
+    self.assertAlmostEqual(cost, 0.14 + 0.014 + 0.42, places=6)
+
+    # alien-harness live command wires DeepSeek + pele-calc MCP
+    cmd = auto_improve.build_alien_harness_live_cmd(
+        "/usr/local/bin/alien-harness", Path(ROOT), "/tmp/db",
+        "deepseek", "deepseek-chat", "openai", "", "DEEPSEEK_API_KEY",
+    )
+    self.assertIn("--provider", cmd)
+    self.assertEqual(cmd[cmd.index("--provider") + 1], "deepseek")
+    self.assertEqual(cmd[cmd.index("--model") + 1], "deepseek-chat")
+    self.assertEqual(cmd[cmd.index("--api-key-env") + 1], "DEEPSEEK_API_KEY")
+    self.assertTrue(any("pele-calc=" in c for c in cmd))
+
+    # Mock OpenAI-compatible DeepSeek endpoint verifies max_completion_tokens=8192,
+    # omitted reasoning_effort, and prompt_cache_hit_tokens accounting.
+    captured = []
+
+    class DeepSeekMock(BaseHTTPRequestHandler):
+      def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        captured.append(body)
+        out = {
+            "id": "ds_1", "object": "chat.completion", "created": 0, "model": body.get("model"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520, "prompt_cache_hit_tokens": 400},
+        }
+        raw = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+      def log_message(self, *a):
+        pass
+
+    srv = HTTPServer(("127.0.0.1", 0), DeepSeekMock)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+      with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if k not in ("MODEL_NAME", "GEMINI_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL")}
+        env["DEEPSEEK_API_KEY"] = "ds-mock-key"
+        p = subprocess.run(
+            [
+                sys.executable, os.path.join(ROOT, "run_local.py"),
+                "--provider", "deepseek", "--no-verify",
+                "--task", os.path.join(ROOT, "tasks", "beam-mini"),
+                "--base-url", f"http://127.0.0.1:{srv.server_port}/v1",
+                "--min-interval", "0", "--max-calls", "2",
+                "--workdir", os.path.join(d, "w"),
+            ],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+    finally:
+      srv.shutdown()
+      srv.server_close()
+    self.assertIn("=== RESULT ===", p.stdout, p.stdout[-1000:] + p.stderr[-1000:])
+    res_json = json.loads(p.stdout.split("=== RESULT ===", 1)[1].split("workdir kept", 1)[0])
+    self.assertEqual(res_json["model"], "deepseek-chat")
+    self.assertEqual(res_json["tokens"]["cached"], 400)
+    self.assertEqual(captured[0]["max_completion_tokens"], 8192)
+    self.assertNotIn("reasoning_effort", captured[0])
 
 
 if __name__ == "__main__":

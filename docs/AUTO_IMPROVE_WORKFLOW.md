@@ -54,11 +54,24 @@ bash scripts/run-auto-improve.sh --mode audit
 # Dry-run evolution plan ($0)
 bash scripts/run-auto-improve.sh --mode evolve-dry
 
-# Opt-in live LLM evolution inside an isolated git worktree (requires free-tier API key)
-GEMINI_API_KEY=... bash scripts/run-auto-improve.sh --mode evolve-live --max-rounds 2
+# Opt-in live LLM evolution via DeepSeek API inside an isolated git worktree
+# Default: --provider deepseek --model deepseek-chat --api-dialect openai (https://api.deepseek.com/v1)
+# Also supports --model deepseek-reasoner and --api-dialect anthropic (https://api.deepseek.com/anthropic/v1/messages)
+DEEPSEEK_API_KEY=... bash scripts/run-auto-improve.sh --mode evolve-live --max-rounds 2
 
-# Install macOS 6-hour launchd schedule (runs evolve-dry at 00:17, 06:17, 12:17, 18:17)
-bash deploy/local/install-local-workflow.sh
+# Run PELE harness directly on public tasks with DeepSeek API + pele_calc_mcp
+DEEPSEEK_API_KEY=... .venv/bin/python run_local.py --provider deepseek --model deepseek-chat \
+  --task tasks/beam-mini \
+  --mcp-server "pele-calc=.venv/bin/python tools/pele_calc_mcp.py"
+
+# Store DEEPSEEK_API_KEY locally outside git (loaded automatically by scripts/run-auto-improve.sh)
+mkdir -p ~/.config/aikit-pele && chmod 700 ~/.config/aikit-pele
+printf 'DEEPSEEK_API_KEY=your_key_here\n' > ~/.config/aikit-pele/deepseek.env && chmod 600 ~/.config/aikit-pele/deepseek.env
+# Or save in macOS Keychain:
+# security add-generic-password -U -a "$USER" -s DEEPSEEK_API_KEY -w
+
+# Install macOS 6-hour launchd schedule (runs evolve-dry at 00:17, 06:17, 12:17, 18:17; pass evolve-live to enable live DeepSeek rounds)
+bash deploy/local/install-local-workflow.sh evolve-dry
 ```
 
 ## Safety & Truthfulness Policy (`AGENTS.md`)

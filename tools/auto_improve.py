@@ -354,6 +354,9 @@ def _format_report_md(report: dict) -> str:
       f"killed={pyp.get('killed', 0)}, survived={pyp.get('survived', 0)}, flaky={pyp.get('flaky', 0)}",
       f"- Synthetic public benchmark (3 tasks, zero competition data): mean=**{pub.get('mean_score', 0.0):.4f}** "
       f"(all_perfect={pub.get('all_perfect')})",
+      f"- Live LLM target: provider=`{report.get('dry_run_plan', {}).get('provider', 'deepseek')}`, "
+      f"model=`{report.get('dry_run_plan', {}).get('model', 'deepseek-chat')}`, "
+      f"key_configured=`{report.get('dry_run_plan', {}).get('api_key_configured', bool(os.environ.get('DEEPSEEK_API_KEY')))}`",
       "",
       "## TTHE 3-Role Ranked Proposals (`I*C/E`)",
   ]
@@ -370,15 +373,66 @@ def _format_report_md(report: dict) -> str:
   return "\n".join(lines) + "\n"
 
 
-def run_live_worktree_round(rounds: int, model: str, provider: str) -> dict:
-  """Opt-in live evolution round using alien-harness inside an isolated git worktree."""
-  key_env = "GEMINI_API_KEY" if os.environ.get("GEMINI_API_KEY") else (
-      "OPENAI_API_KEY" if os.environ.get("OPENAI_API_KEY") else (
-          "ANTHROPIC_API_KEY" if os.environ.get("ANTHROPIC_API_KEY") else ""
-      )
-  )
+def resolve_llm_env_key(provider: str) -> str:
+  """Selects the active API key env var, prioritizing DeepSeek when provider is deepseek."""
+  p = provider.strip().lower()
+  if p == "deepseek":
+    return "DEEPSEEK_API_KEY" if os.environ.get("DEEPSEEK_API_KEY") else ""
+  if p in ("google", "gemini"):
+    return "GEMINI_API_KEY" if os.environ.get("GEMINI_API_KEY") else ""
+  if p == "anthropic":
+    return "ANTHROPIC_API_KEY" if os.environ.get("ANTHROPIC_API_KEY") else ""
+  for k in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"):
+    if os.environ.get(k):
+      return k
+  return ""
+
+
+def build_alien_harness_live_cmd(
+    ah: str,
+    wt_dir: Path,
+    db: str,
+    provider: str,
+    model: str,
+    api_dialect: str,
+    api_base: str,
+    key_env: str,
+) -> list[str]:
+  """Builds the alien-harness live RPC command wired with DeepSeek + dual stdio MCP servers."""
+  py = _python_bin()
+  cmd = [
+      ah, "--mode", "rpc", "--live-llm",
+      "--provider", provider,
+      "--model", model,
+      "--api-key-env", key_env,
+      "--workspace", str(wt_dir),
+      "--db", db,
+      "--allow-write", "--allow-bash",
+      "--sandbox", "auto",
+      "--trust-repo-hooks",
+      "--mcp-stdio", f"pele-calc={py} {wt_dir / 'tools' / 'pele_calc_mcp.py'}",
+  ]
+  if api_dialect:
+    cmd += ["--api-dialect", api_dialect]
+  if api_base:
+    cmd += ["--api-base", api_base]
+  if DEFAULT_PIT_FLAKY_MCP.is_file():
+    cmd += ["--mcp-stdio", f"pit-flaky={py} {DEFAULT_PIT_FLAKY_MCP}"]
+  return cmd
+
+
+def run_live_worktree_round(
+    rounds: int,
+    model: str,
+    provider: str,
+    api_dialect: str = "openai",
+    api_base: str = "",
+) -> dict:
+  """Opt-in live evolution round using alien-harness (DeepSeek API default) in an isolated git worktree."""
+  key_env = resolve_llm_env_key(provider)
   if not key_env:
-    return {"status": "BLOCKED", "reason": "no API key env set (GEMINI_API_KEY/OPENAI_API_KEY/ANTHROPIC_API_KEY)"}
+    want = "DEEPSEEK_API_KEY" if provider == "deepseek" else "DEEPSEEK_API_KEY/GEMINI_API_KEY/OPENAI_API_KEY"
+    return {"status": "BLOCKED", "provider": provider, "reason": f"missing API key env ({want})"}
   capped = min(max(1, rounds), MAX_EMPIRICAL_ROUNDS)
   ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
   branch = f"improve/auto-{ts}"
@@ -399,13 +453,11 @@ def run_live_worktree_round(rounds: int, model: str, provider: str) -> dict:
         "run unittest + ruff, and never modify taskbridge.py or competition results."
     )
     with tempfile.TemporaryDirectory(prefix="pele-live-db-") as db:
+      cmd = build_alien_harness_live_cmd(
+          ah, wt_dir, db, provider, model, api_dialect, api_base, key_env,
+      )
       proc = subprocess.run(
-          [
-              ah, "--mode", "rpc", "--live-llm",
-              "--provider", provider, "--model", model, "--api-key-env", key_env,
-              "--workspace", str(wt_dir), "--db", db,
-              "--allow-write", "--allow-bash", "--sandbox", "auto", "--trust-repo-hooks",
-          ],
+          cmd,
           input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
           capture_output=True, text=True, timeout=600,
       )
@@ -417,6 +469,9 @@ def run_live_worktree_round(rounds: int, model: str, provider: str) -> dict:
       return {"status": "REJECTED_TAINT", "branch": branch, "taints": taints}
     return {
         "status": "COMPLETED" if proc.returncode == 0 else "ERROR",
+        "provider": provider,
+        "model": model,
+        "api_dialect": api_dialect,
         "rounds_cap": capped,
         "branch": branch,
         "worktree": str(wt_dir),
@@ -439,8 +494,12 @@ def main(argv=None):
   ap.add_argument("--py-pit-max", type=int, default=0, help="cap py_pit mutants (0=all)")
   ap.add_argument("--py-pit-k", type=int, default=1, help="K repeated runs per mutant")
   ap.add_argument("--max-rounds", type=int, default=2)
-  ap.add_argument("--provider", default="google")
-  ap.add_argument("--model", default="gemini-2.5-pro")
+  ap.add_argument("--provider", default=os.environ.get("PELE_LLM_PROVIDER", "deepseek"))
+  ap.add_argument("--model", default=os.environ.get("PELE_LLM_MODEL", "deepseek-chat"))
+  ap.add_argument("--api-dialect", default=os.environ.get("PELE_LLM_DIALECT", "openai"),
+                  help="wire dialect for alien-harness (openai or anthropic for DeepSeek)")
+  ap.add_argument("--api-base", default=os.environ.get("PELE_LLM_API_BASE", ""),
+                  help="optional API base override (default: https://api.deepseek.com/v1)")
   ap.add_argument("--out-dir", default=str(ROOT / "runs" / "improve"))
   args = ap.parse_args(argv)
 
@@ -486,9 +545,22 @@ def main(argv=None):
   report["proposals"] = build_tthe_proposals(report)
 
   if args.mode == "evolve-live":
-    report["live_evolution"] = run_live_worktree_round(args.max_rounds, args.model, args.provider)
+    report["live_evolution"] = run_live_worktree_round(
+        args.max_rounds, args.model, args.provider, args.api_dialect, args.api_base,
+    )
   elif args.mode == "evolve-dry":
     report["dry_run_plan"] = {
+        "provider": args.provider,
+        "model": args.model,
+        "api_dialect": args.api_dialect,
+        "endpoint": args.api_base or (
+            "https://api.deepseek.com/anthropic/v1/messages"
+            if args.provider == "deepseek" and args.api_dialect == "anthropic"
+            else "https://api.deepseek.com/v1/chat/completions"
+            if args.provider == "deepseek"
+            else "provider-default"
+        ),
+        "api_key_configured": bool(resolve_llm_env_key(args.provider)),
         "worktree_pattern": ".alien-worktrees/improve-<UTC>",
         "max_rounds": min(args.max_rounds, MAX_EMPIRICAL_ROUNDS),
         "roles": ["conservative-repair", "independent-exploration", "adversarial-audit"],
