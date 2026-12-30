@@ -414,6 +414,7 @@ def build_alien_harness_live_cmd(
       "--workspace", str(wt_dir),
       "--db", db,
       "--allow-write", "--allow-bash",
+      "--max-turns", "64",
       "--sandbox", "auto",
       "--trust-repo-hooks",
       "--mcp-stdio", f"pele-calc={py} {wt_dir / 'tools' / 'pele_calc_mcp.py'}",

@@ -2,5 +2,5 @@
 ;; Untrusted workspace config can only tighten (never escalate) security policies.
 ((model "deepseek-chat")
  (prompt-cache t)
- (max-turns 24)
+ (max-turns 64)
  (skills-dirs (".alien-harness/skills" ".agents/skills")))

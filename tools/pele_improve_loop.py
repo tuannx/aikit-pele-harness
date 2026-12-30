@@ -79,7 +79,8 @@ def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
       return True, f"live PELE calls reduced ({base_live['total_calls']} -> {cand_live['total_calls']}) at score 1.0"
 
   if cand_pit > base_pit:
-    return True, f"py_pit verify.py improved ({base_pit} -> {cand_pit} bps)"
+    tgt = candidate.get("py_pit_target") or baseline.get("py_pit_target") or "verify.py"
+    return True, f"py_pit {tgt} improved ({base_pit} -> {cand_pit} bps)"
 
   return False, "no measurable improvement over baseline"
 
