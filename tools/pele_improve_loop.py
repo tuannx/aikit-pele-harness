@@ -39,7 +39,124 @@ PUBLIC_TASKS = (
 PIT_TARGETS = {
     "verify.py": "tests/test_verify_paths.py tests/test_verify_formats.py",
     "tools/pele_calc_mcp.py": "tests/test_pele_calc_mcp.py",
+    "tools/colab_batch.py": "tests/test_colab_batch.py",
+    "tools/pre_push_gate.py": "tests/test_auto_improve_and_gates.py",
 }
+AUTO_PIT_CASCADE = (
+    "verify.py",
+    "tools/pele_calc_mcp.py",
+    "tools/colab_batch.py",
+    "tools/pre_push_gate.py",
+)
+
+
+def parse_review_verdict(text: str) -> tuple[bool, str]:
+  """Parses strict JSON verdict from the independent reviewer agent (fail-closed)."""
+  raw = (text or "").strip()
+  if not raw:
+    return False, "empty reviewer response"
+  # Strip optional markdown code fences or locate first JSON object.
+  start = raw.find("{")
+  end = raw.rfind("}")
+  if start < 0 or end <= start:
+    return False, f"non-JSON reviewer response: {raw[:120]}"
+  try:
+    obj = json.loads(raw[start : end + 1])
+  except ValueError as exc:
+    return False, f"malformed reviewer JSON ({exc})"
+  verdict = str(obj.get("verdict") or "").strip().upper()
+  blocking = obj.get("blocking_issues") or []
+  summary = str(obj.get("summary") or "").strip() or verdict
+  if verdict == "APPROVE" and not blocking:
+    return True, summary[:200]
+  issues = "; ".join(str(x) for x in blocking[:3])
+  return False, f"{verdict or 'REJECT'}: {issues or summary}"[:200]
+
+
+def run_independent_review(
+    wt_dir: Path,
+    role: str,
+    changed: list[str],
+    diff_patch: str,
+    metric_reason: str,
+    provider: str,
+    model: str,
+    api_dialect: str,
+    key_env: str,
+) -> tuple[bool, str]:
+  """Runs a fresh, read-only independent reviewer alien-harness agent on the candidate diff."""
+  prompt = (
+      "You are an INDEPENDENT READ-ONLY CODE REVIEWER for aikit-pele-harness.\n"
+      f"Author role: {role}\n"
+      f"Deterministic gate result: PASS ({metric_reason})\n"
+      f"Changed files: {changed}\n"
+      "Review the diff below for:\n"
+      "1. Correctness, edge cases, and no weakened/tautological assertions or test cheating.\n"
+      "2. Zero secrets, zero competition data, zero edits to taskbridge.py, decision-record.json, "
+      "or verified README competition tables.\n"
+      "3. Clean, minimal, maintainable diff.\n\n"
+      f"```diff\n{diff_patch[:12000]}\n```\n\n"
+      "Respond ONLY with a single JSON object (no extra prose):\n"
+      '{"verdict": "APPROVE" or "REQUEST_CHANGES", "summary": "<1 sentence>", "blocking_issues": []}'
+  )
+  reply = ""
+  with tempfile.TemporaryDirectory(prefix="pele-review-db-") as db, auto_improve._macos_tls_bridge_if_needed(provider, "") as eff_base:
+    cmd = auto_improve.build_alien_harness_reviewer_cmd(
+        auto_improve._alien_harness_bin(), wt_dir, db,
+        provider, model, api_dialect, eff_base, key_env,
+    )
+    proc = subprocess.run(
+        cmd,
+        input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
+        capture_output=True, text=True, timeout=180,
+    )
+    for ln in proc.stdout.splitlines():
+      try:
+        ev = json.loads(ln)
+      except ValueError:
+        continue
+      if ev.get("type") == "message_update":
+        ame = ev.get("assistantMessageEvent") or {}
+        if ame.get("type") == "text_end":
+          reply = str(ame.get("content", ""))
+  return parse_review_verdict(reply)
+
+
+def _auto_merge_and_clean(branch: str, wt_dir: Path, auto_push_remote: str) -> tuple[bool, bool, str]:
+  """Fast-forwards active non-main branch to `branch`, removes worktree/branch, optionally pushes."""
+  cur = subprocess.run(
+      ["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"],
+      capture_output=True, text=True,
+  ).stdout.strip()
+  if cur in ("main", "master", "HEAD", ""):
+    return False, False, f"refused auto-merge into protected/detached ref {cur!r}"
+  dirty = subprocess.run(
+      ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+      capture_output=True, text=True,
+  ).stdout.strip()
+  if dirty:
+    return False, False, "refused auto-merge: main worktree has uncommitted tracked changes"
+  ff = subprocess.run(
+      ["git", "-C", str(ROOT), "merge", "--ff-only", branch],
+      capture_output=True, text=True,
+  )
+  if ff.returncode != 0:
+    return False, False, f"ff-only merge failed: {ff.stderr.strip()[:120]}"
+  subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+  subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
+  pushed = False
+  note = f"merged into {cur}"
+  if auto_push_remote:
+    p = subprocess.run(
+        ["git", "-C", str(ROOT), "push", auto_push_remote, cur],
+        capture_output=True, text=True, timeout=120,
+    )
+    if p.returncode == 0:
+      pushed = True
+      note += f" & pushed to {auto_push_remote}/{cur}"
+    else:
+      note += f" (push failed: {p.stderr.strip()[:100]})"
+  return True, pushed, note
 
 
 def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
@@ -211,7 +328,15 @@ def main(argv=None):
   ap.add_argument("--max-spend-usd", type=float, default=0.50, help="hard spend ceiling per loop invocation")
   ap.add_argument("--live-bench", action="store_true", help="also run live DeepSeek PELE public tasks each round")
   ap.add_argument("--tasks", default="beam-mini,diaphragm-mini,mep-cooling-mini,shoring-mini", help="comma-separated public tasks for --live-bench")
-  ap.add_argument("--pit-target", default="auto", choices=("auto", "verify.py", "tools/pele_calc_mcp.py"), help="Python module for py_pit ratchet")
+  ap.add_argument(
+      "--pit-target",
+      default="auto",
+      choices=("auto", *AUTO_PIT_CASCADE),
+      help="Python module for py_pit ratchet ('auto' cascades once a target hits 10000 bps)",
+  )
+  ap.add_argument("--no-review", action="store_true", help="skip independent read-only reviewer agent")
+  ap.add_argument("--auto-merge", action="store_true", help="auto fast-forward approved commits into active non-main branch and clean worktree")
+  ap.add_argument("--auto-push", default="", help="git remote to push after auto-merge (e.g. 'tuannx')")
   ap.add_argument("--dry-run", action="store_true", help="measure baseline and print loop plan ($0, no edits)")
   ap.add_argument("--ledger", default=str(ROOT / "runs" / "improve" / "loop_ledger.jsonl"))
   args = ap.parse_args(argv)
@@ -226,19 +351,18 @@ def main(argv=None):
   ledger_path = Path(args.ledger)
   ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
-  pit_target = "verify.py" if args.pit_target == "auto" else args.pit_target
-  print(f"[pele-loop] measuring baseline (rounds={rounds}, model={args.model}, live_bench={args.live_bench}, pit_target={args.pit_target}, max_spend=${args.max_spend_usd:.2f})", flush=True)
+  pit_target = AUTO_PIT_CASCADE[0] if args.pit_target == "auto" else args.pit_target
+  print(f"[pele-loop] measuring baseline (rounds={rounds}, model={args.model}, live_bench={args.live_bench}, pit_target={args.pit_target}, review={not args.no_review}, auto_merge={args.auto_merge}, max_spend=${args.max_spend_usd:.2f})", flush=True)
   baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks, pit_target=pit_target)
-  if args.pit_target == "auto" and baseline["py_pit_bps"] >= 10000:
-    pit_target = "tools/pele_calc_mcp.py"
-    print(f"[pele-loop] verify.py saturated at 10000 bps -> auto-switching py_pit target to {pit_target}", flush=True)
-    mcp_m = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target)
-    baseline["py_pit_target"] = mcp_m["py_pit_target"]
-    baseline["py_pit_bps"] = mcp_m["py_pit_bps"]
-    baseline["py_pit_killed"] = mcp_m["py_pit_killed"]
-    baseline["py_pit_survived"] = mcp_m["py_pit_survived"]
-    baseline["py_pit_flaky"] = mcp_m["py_pit_flaky"]
-    baseline["py_pit_survivors"] = mcp_m["py_pit_survivors"]
+  if args.pit_target == "auto":
+    for next_target in AUTO_PIT_CASCADE[1:]:
+      if baseline["py_pit_bps"] < 10000:
+        break
+      print(f"[pele-loop] {pit_target} saturated at 10000 bps -> auto-switching py_pit target to {next_target}", flush=True)
+      pit_target = next_target
+      nxt = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target)
+      for k in ("py_pit_target", "py_pit_bps", "py_pit_killed", "py_pit_survived", "py_pit_flaky", "py_pit_survivors"):
+        baseline[k] = nxt[k]
   live_base = baseline.get("live_pele")
   live_str = (
       f" live_pele=mean:{live_base['mean_score']} calls:{live_base['total_calls']} cost:${live_base['total_cost_usd']:.6f}"
@@ -344,6 +468,11 @@ def main(argv=None):
       taints = auto_improve.check_verifier_taint(changed, diff_patch)
 
       cand_live = None
+      review_approved = None
+      review_summary = ""
+      merged = False
+      pushed = False
+      merge_note = ""
       if not changed:
         decision_keep, reason = False, f"agent made no file changes (tools={agent_tools})"
       elif taints:
@@ -354,14 +483,29 @@ def main(argv=None):
         cand_live = cand.get("live_pele")
         spend_usd += float((cand_live or {}).get("total_cost_usd") or 0.0)
         decision_keep, reason = score_candidate(baseline, cand)
+        if decision_keep and not args.no_review:
+          review_approved, review_summary = run_independent_review(
+              wt_dir, role, changed, diff_patch, reason,
+              args.provider, args.model, args.api_dialect, key_env,
+          )
+          if not review_approved:
+            decision_keep = False
+            reason = f"independent reviewer rejected: {review_summary}"
         if decision_keep:
           subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], check=True)
+          commit_msg = f"improve({role}): {reason}"
+          if review_summary:
+            commit_msg += f"\n\nReviewed-by: alien-harness-independent-reviewer ({review_summary})"
           subprocess.run(
-              ["git", "-C", str(wt_dir), "commit", "-m", f"improve({role}): {reason}"],
+              ["git", "-C", str(wt_dir), "commit", "-m", commit_msg],
               check=True, capture_output=True, text=True,
           )
           baseline = cand
-          current_ref = branch
+          if args.auto_merge:
+            merged, pushed, merge_note = _auto_merge_and_clean(branch, wt_dir, args.auto_push)
+            current_ref = "HEAD" if merged else branch
+          else:
+            current_ref = branch
           kept_branches.append(branch)
 
       entry = {
@@ -372,6 +516,11 @@ def main(argv=None):
           "changed_files": changed,
           "agent_tools": agent_tools,
           "agent_reply": agent_reply,
+          "review_approved": review_approved,
+          "review_summary": review_summary,
+          "merged": merged,
+          "pushed": pushed,
+          "merge_note": merge_note,
           "kept": decision_keep,
           "reason": reason,
           "elapsed_s": round(time.monotonic() - started, 1),
@@ -382,7 +531,9 @@ def main(argv=None):
       }
       with open(ledger_path, "a", encoding="utf-8") as lf:
         lf.write(json.dumps(entry) + "\n")
-      print(f"[pele-loop] round {r_idx}/{rounds} ({role}): kept={decision_keep} | {reason} | changed={changed}", flush=True)
+      rev_tag = f" review={'APPROVE' if review_approved else 'REJECT'}" if review_approved is not None else ""
+      mrg_tag = f" [{merge_note}]" if merge_note else ""
+      print(f"[pele-loop] round {r_idx}/{rounds} ({role}): kept={decision_keep}{rev_tag}{mrg_tag} | {reason} | changed={changed}", flush=True)
       if not decision_keep:
         failed_notes.append(f"round {r_idx} ({role}): {reason}")
     finally:

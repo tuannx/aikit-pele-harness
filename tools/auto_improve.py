@@ -428,6 +428,34 @@ def build_alien_harness_live_cmd(
   return cmd
 
 
+def build_alien_harness_reviewer_cmd(
+    ah: str,
+    wt_dir: Path,
+    db: str,
+    provider: str,
+    model: str,
+    api_dialect: str,
+    api_base: str,
+    key_env: str,
+) -> list[str]:
+  """Builds a fresh, read-only independent reviewer alien-harness RPC command (no write/bash)."""
+  cmd = [
+      ah, "--mode", "rpc", "--live-llm",
+      "--provider", provider,
+      "--model", model,
+      "--api-key-env", key_env,
+      "--workspace", str(wt_dir),
+      "--db", db,
+      "--max-turns", "8",
+      "--sandbox", "auto",
+  ]
+  if api_dialect:
+    cmd += ["--api-dialect", api_dialect]
+  if api_base:
+    cmd += ["--api-base", api_base]
+  return cmd
+
+
 @contextlib.contextmanager
 def _macos_tls_bridge_if_needed(provider: str, api_base: str):
   """Loopback HTTPS bridge on macOS when alien's Linux-only CA paths are absent."""
