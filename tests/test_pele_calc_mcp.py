@@ -53,6 +53,50 @@ class PeleCalcMCPTests(unittest.TestCase):
     with self.assertRaises(ValueError):
       pele_calc_mcp.eng_convert_units({"value": 5.0, "from_unit": "m", "to_unit": "kN"})
 
+  def test_line_load_moment_and_unit_weight_conversion_factors(self):
+    # Exact published SI factors as independent literals (not derived from UNIT_GROUPS),
+    # so arithmetic mutants (Div<->Mult) in the conversion table are killed.
+    line_load_cases = [
+        ("plf", 14.593902937206362),
+        ("klf", 14593.902937206363),
+        ("lbf/in", 175.12683524647636),
+    ]
+    for unit, expected in line_load_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "N/m"})
+      self.assertEqual(res["dimension"], "line_load")
+      self.assertAlmostEqual(res["value"], expected, places=6)
+      self.assertAlmostEqual(res["si_value"], expected, places=6)
+
+    moment_cases = [
+        ("lbf*ft", 1.3558179483314003),
+        ("kip*ft", 1355.8179483314004),
+        ("lbf*in", 0.11298482902761668),
+        ("kip*in", 112.98482902761668),
+    ]
+    for unit, expected in moment_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "N*m"})
+      self.assertEqual(res["dimension"], "moment")
+      self.assertAlmostEqual(res["value"], expected, places=9)
+      self.assertAlmostEqual(res["si_value"], expected, places=9)
+
+    unit_weight_cases = [
+        ("pcf", 157.08746384624618),
+        ("kcf", 157087.46384624616),
+    ]
+    for unit, expected in unit_weight_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "N/m3"})
+      self.assertEqual(res["dimension"], "unit_weight")
+      self.assertAlmostEqual(res["value"], expected, places=6)
+      self.assertAlmostEqual(res["si_value"], expected, places=6)
+
+    # Reverse direction (canonical SI -> US customary) pins the division, not only the product.
+    back = pele_calc_mcp.eng_convert_units({"value": 14.593902937206362, "from_unit": "N/m", "to_unit": "plf"})
+    self.assertAlmostEqual(back["value"], 1.0, places=9)
+    back_m = pele_calc_mcp.eng_convert_units({"value": 1355.8179483314004, "from_unit": "N*m", "to_unit": "kip*ft"})
+    self.assertAlmostEqual(back_m["value"], 1.0, places=9)
+    back_w = pele_calc_mcp.eng_convert_units({"value": 157.08746384624618, "from_unit": "N/m3", "to_unit": "pcf"})
+    self.assertAlmostEqual(back_w["value"], 1.0, places=9)
+
   def test_beam_simply_supported_matches_beam_mini_reference(self):
     beam_data = json.load(open(os.path.join(ROOT, "tasks", "beam-mini", "data", "beam.json")))
     ref = _load_grader("beam-mini").reference()
