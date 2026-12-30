@@ -758,7 +758,15 @@ TOOL_DEFS = [
             "properties": {
                 "span_m": {"type": "number"},
                 "uniform_load_kN_per_m": {"type": "number"},
-                "point_loads": {"type": "array"},
+                "point_loads": {
+                    "type": "array",
+                    "description": "Downward point loads; position_m measured from the fixed end.",
+                    "items": {
+                        "type": "object",
+                        "properties": {"magnitude_kN": {"type": "number"}, "position_m": {"type": "number"}},
+                        "required": ["magnitude_kN", "position_m"],
+                    },
+                },
                 "elastic_modulus_GPa": {"type": "number"},
                 "second_moment_of_area_cm4": {"type": "number"},
             },
@@ -844,10 +852,26 @@ TOOL_DEFS = [
                 "net_pressure_kPa": {"type": "number"},
                 "width_B_m": {"type": "number"},
                 "poisson_ratio": {"type": "number"},
-                "influence_factor_Is": {"type": "number"},
+                "influence_factor_Is": {"type": "number", "description": "default 0.88."},
                 "elastic_modulus_Es_kPa": {"type": "number"},
-                "clay_layers": {"type": "array"},
-                "allowable_settlement_mm": {"type": "number"},
+                "clay_layers": {
+                    "type": "array",
+                    "description": "One object per clay sublayer, top down.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "thickness_m": {"type": "number"},
+                            "e0": {"type": "number"},
+                            "Cc": {"type": "number"},
+                            "Cr": {"type": "number", "description": "recompression index, default 0 (NC)."},
+                            "sigma0_kPa": {"type": "number", "description": "effective overburden at layer mid-depth."},
+                            "dsigma_kPa": {"type": "number", "description": "net stress increment from the footing."},
+                            "sigma_p_kPa": {"type": "number", "description": "preconsolidation pressure, defaults to sigma0."},
+                        },
+                        "required": ["thickness_m", "e0", "Cc", "sigma0_kPa", "dsigma_kPa"],
+                    },
+                },
+                "allowable_settlement_mm": {"type": "number", "description": "default 25."},
             },
             "required": ["net_pressure_kPa", "width_B_m", "poisson_ratio", "elastic_modulus_Es_kPa"],
         },
@@ -869,21 +893,54 @@ TOOL_DEFS = [
     },
     {
         "name": "eng_mep_hydraulics_cooling",
-        "description": "MEP cooling load (mode=cooling), pipe Darcy-Weisbach head loss/Reynolds (mode=pipe), or ASTM E119 fire curve (mode=fire_astm_e119).",
+        "description": (
+            "Unified MEP / fire calculator: pass mode plus ONLY that mode's args (one call, no guessing). "
+            "mode=cooling needs mass_flow_kg_s, delta_T_K (optional cp_kJ_kgK, density_kg_m3) -> "
+            "sensible_cooling_kW, TR, volumetric flow in m3_s / L_s / cfm / gpm. "
+            "mode=pipe needs diameter_m, length_m, velocity_m_s (optional density_kg_m3, viscosity_Pa_s, "
+            "roughness_m) -> Reynolds, regime, Darcy f (Haaland), head_loss_m, pressure_drop_kPa. "
+            "mode=fire_astm_e119 needs time_hours OR time_minutes (optional t0_C) -> temp_C, temp_F."
+        ),
         "inputSchema": {
             "type": "object",
-            "properties": {"mode": {"type": "string"}},
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["cooling", "pipe", "fire_astm_e119"],
+                    "description": "Which sub-calculation to run; selects the required args below.",
+                },
+                "mass_flow_kg_s": {"type": "number", "description": "cooling: air/fluid mass flow rate."},
+                "delta_T_K": {"type": "number", "description": "cooling: temperature rise/drop."},
+                "cp_kJ_kgK": {"type": "number", "description": "cooling: specific heat, default 1.005 (air)."},
+                "density_kg_m3": {"type": "number", "description": "cooling/pipe: fluid density."},
+                "diameter_m": {"type": "number", "description": "pipe: internal diameter."},
+                "length_m": {"type": "number", "description": "pipe: pipe length."},
+                "velocity_m_s": {"type": "number", "description": "pipe: mean velocity."},
+                "viscosity_Pa_s": {"type": "number", "description": "pipe: dynamic viscosity, default 1.002e-3."},
+                "roughness_m": {"type": "number", "description": "pipe: absolute roughness, default 4.5e-5."},
+                "time_hours": {"type": "number", "description": "fire_astm_e119: exposure hours."},
+                "time_minutes": {"type": "number", "description": "fire_astm_e119: exposure minutes (instead of hours)."},
+                "t0_C": {"type": "number", "description": "fire_astm_e119: ambient start temperature, default 20 C."},
+            },
             "required": ["mode"],
         },
     },
     {
         "name": "eng_rul_broadcast_shim",
-        "description": "Scalar-to-8-wide arena broadcast shim for Issue #9 PELE rul-mcp-wasm engineering pack + exact reference scalar.",
+        "description": (
+            "Scalar-to-8-wide arena broadcast shim for Issue #9 PELE rul-mcp-wasm engineering pack + exact reference scalar. "
+            "scalar_args accepts an object keyed by the param names, or a list in this exact order: "
+            + "; ".join(f"{name}({', '.join(params)})" for name, (params, _) in sorted(RUL_SHIM_FORMULAS.items()))
+            + ". Returns rul_frame_8wide (8 lanes per param) and reference_scalar."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "function_name": {"type": "string"},
-                "scalar_args": {"type": ["array", "object"]},
+                "function_name": {"type": "string", "enum": sorted(RUL_SHIM_FORMULAS)},
+                "scalar_args": {
+                    "type": ["array", "object"],
+                    "description": "Object of param->value, or positional list in the documented order.",
+                },
             },
             "required": ["function_name", "scalar_args"],
         },
