@@ -17,17 +17,23 @@ Unifies:
      zero auto-merge to main, zero secrets, zero Kaggle submission.
 """
 import argparse
+import contextlib
 import datetime as dt
+import http.client
 import importlib.util
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 HOME = Path.home()
@@ -421,6 +427,61 @@ def build_alien_harness_live_cmd(
   return cmd
 
 
+@contextlib.contextmanager
+def _macos_tls_bridge_if_needed(provider: str, api_base: str):
+  """Loopback HTTPS bridge on macOS when alien's Linux-only CA paths are absent."""
+  if (
+      sys.platform != "darwin"
+      or api_base
+      or provider.strip().lower() != "deepseek"
+      or os.path.isfile("/etc/ssl/certs/ca-certificates.crt")
+      or os.path.isfile("/etc/pki/tls/certs/ca-bundle.crt")
+  ):
+    yield api_base
+    return
+
+  ssl_ctx = ssl.create_default_context()
+
+  class BridgeHandler(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+      length = int(self.headers.get("Content-Length", "0"))
+      body = self.rfile.read(length) if length > 0 else b""
+      fwd_headers = {
+          k: v for k, v in self.headers.items()
+          if k.lower() in ("authorization", "content-type", "accept", "x-api-key", "anthropic-version")
+      }
+      fwd_headers["Host"] = "api.deepseek.com"
+      conn = http.client.HTTPSConnection("api.deepseek.com", 443, context=ssl_ctx, timeout=180)
+      try:
+        conn.request("POST", urlsplit(self.path).path, body=body, headers=fwd_headers)
+        resp = conn.getresponse()
+        self.send_response(resp.status)
+        for hk, hv in resp.getheaders():
+          if hk.lower() not in ("transfer-encoding", "connection", "content-encoding"):
+            self.send_header(hk, hv)
+        self.end_headers()
+        while True:
+          chunk = resp.read(4096)
+          if not chunk:
+            break
+          self.wfile.write(chunk)
+          self.wfile.flush()
+      finally:
+        conn.close()
+
+    def log_message(self, *a):
+      pass
+
+  srv = ThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler)
+  t = threading.Thread(target=srv.serve_forever, daemon=True)
+  t.start()
+  try:
+    yield f"http://127.0.0.1:{srv.server_port}"
+  finally:
+    srv.shutdown()
+    srv.server_close()
+
+
 def run_live_worktree_round(
     rounds: int,
     model: str,
@@ -452,9 +513,9 @@ def run_live_worktree_round(
         "Propose and implement ONE focused conservative-repair improvement with tests, "
         "run unittest + ruff, and never modify taskbridge.py or competition results."
     )
-    with tempfile.TemporaryDirectory(prefix="pele-live-db-") as db:
+    with tempfile.TemporaryDirectory(prefix="pele-live-db-") as db, _macos_tls_bridge_if_needed(provider, api_base) as eff_base:
       cmd = build_alien_harness_live_cmd(
-          ah, wt_dir, db, provider, model, api_dialect, api_base, key_env,
+          ah, wt_dir, db, provider, model, api_dialect, eff_base, key_env,
       )
       proc = subprocess.run(
           cmd,
