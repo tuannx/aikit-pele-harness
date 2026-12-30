@@ -53,6 +53,83 @@ class PeleCalcMCPTests(unittest.TestCase):
     with self.assertRaises(ValueError):
       pele_calc_mcp.eng_convert_units({"value": 5.0, "from_unit": "m", "to_unit": "kN"})
 
+  def test_line_load_moment_and_unit_weight_conversion_factors(self):
+    # Exact published SI factors as independent literals (not derived from UNIT_GROUPS),
+    # so arithmetic mutants (Div<->Mult) in the conversion table are killed.
+    line_load_cases = [
+        ("plf", 14.593902937206362),
+        ("klf", 14593.902937206363),
+        ("lbf/in", 175.12683524647636),
+    ]
+    for unit, expected in line_load_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "N/m"})
+      self.assertEqual(res["dimension"], "line_load")
+      self.assertAlmostEqual(res["value"], expected, places=6)
+      self.assertAlmostEqual(res["si_value"], expected, places=6)
+
+    moment_cases = [
+        ("lbf*ft", 1.3558179483314003),
+        ("kip*ft", 1355.8179483314004),
+        ("lbf*in", 0.11298482902761668),
+        ("kip*in", 112.98482902761668),
+    ]
+    for unit, expected in moment_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "N*m"})
+      self.assertEqual(res["dimension"], "moment")
+      self.assertAlmostEqual(res["value"], expected, places=9)
+      self.assertAlmostEqual(res["si_value"], expected, places=9)
+
+    unit_weight_cases = [
+        ("pcf", 157.08746384624618),
+        ("kcf", 157087.46384624616),
+    ]
+    for unit, expected in unit_weight_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "N/m3"})
+      self.assertEqual(res["dimension"], "unit_weight")
+      self.assertAlmostEqual(res["value"], expected, places=6)
+      self.assertAlmostEqual(res["si_value"], expected, places=6)
+
+    # Power group: 1 BTU/h = 1055.05585262 J / 3600 s, 1 refrigeration ton = 3516.85 W.
+    # Both literals are exact so Div<->Mult on the BTU/h divisor (the surviving
+    # tools/pele_calc_mcp.py:68 mutant) cannot pass.
+    power_cases = [
+        ("BTU/h", 0.2930710701722222),
+        ("ton_ref", 3516.8528420667),
+        ("kW", 1000.0),
+    ]
+    for unit, expected in power_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "W"})
+      self.assertEqual(res["dimension"], "power")
+      self.assertAlmostEqual(res["value"], expected, places=9)
+      self.assertAlmostEqual(res["si_value"], expected, places=9)
+    back_p = pele_calc_mcp.eng_convert_units({"value": 0.2930710701722222, "from_unit": "W", "to_unit": "BTU/h"})
+    self.assertAlmostEqual(back_p["value"], 1.0, places=9)
+
+    # Flow group: 1 cfm = 0.3048**3 / 60 m3/s, 1 gpm = 0.003785411784 / 60 m3/s,
+    # 1 m3/h = 1/3600 m3/s. These were the remaining untested Div->Mult sites in
+    # the conversion table, so they are pinned with exact published SI literals.
+    flow_cases = [
+        ("L/s", 0.001),
+        ("m3/h", 0.0002777777777777778),
+        ("cfm", 0.0004719474432),
+        ("gpm", 6.30901964e-05),
+    ]
+    for unit, expected in flow_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "m3/s"})
+      self.assertEqual(res["dimension"], "flow")
+      self.assertAlmostEqual(res["value"], expected, places=12)
+      self.assertAlmostEqual(res["si_value"], expected, places=12)
+    fwd = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": "m3/s", "to_unit": "m3/h"})
+    self.assertAlmostEqual(fwd["value"], 3600.0, places=9)
+
+    # Reverse direction (canonical SI -> US customary) pins the division, not only the product.
+    back = pele_calc_mcp.eng_convert_units({"value": 14.593902937206362, "from_unit": "N/m", "to_unit": "plf"})
+    self.assertAlmostEqual(back["value"], 1.0, places=9)
+    back_m = pele_calc_mcp.eng_convert_units({"value": 1355.8179483314004, "from_unit": "N*m", "to_unit": "kip*ft"})
+    self.assertAlmostEqual(back_m["value"], 1.0, places=9)
+    back_w = pele_calc_mcp.eng_convert_units({"value": 157.08746384624618, "from_unit": "N/m3", "to_unit": "pcf"})
+    self.assertAlmostEqual(back_w["value"], 1.0, places=9)
+
   def test_beam_simply_supported_matches_beam_mini_reference(self):
     beam_data = json.load(open(os.path.join(ROOT, "tasks", "beam-mini", "data", "beam.json")))
     ref = _load_grader("beam-mini").reference()
@@ -64,6 +141,43 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertAlmostEqual(got["max_deflection_mm"], ref["max_deflection_mm"], places=2)
     self.assertEqual(got["deflection_ok"], ref["deflection_ok"])
     self.assertTrue(got["dual_method_check"]["verified"])
+
+  def test_beam_point_load_at_load_point_branch_and_analytic_peak(self):
+    # Bit-exact pin of the point-load closed form at x == a. Both branches are the same
+    # formula written in mirrored variables, but (p*b)*a and (p*a)*b differ by one ulp
+    # once x == a, so exact equality kills the `x <= a` -> `x < a` boundary mutant.
+    EI = 200.0 * 1e6 * 5000.0 * 1e-8  # kN*m^2
+    at_load_cases = [
+        (4.0, 1.3, 7.0, 0.0007186725),
+        (4.0, 2.7, 13.0, 0.0013346775),
+        (4.0, 3.1, 7.0, 0.0004540724999999998),
+        (6.0, 1.3, 13.0, 0.002696207222222222),
+        (6.0, 4.9, 25.0, 0.004035013888888886),
+        (7.5, 2.7, 10.0, 0.007464960000000002),
+    ]
+    for L, a, p, expected in at_load_cases:
+      got = pele_calc_mcp._ss_point_deflection_at_x(p, a, L, a, EI)
+      self.assertEqual(
+          got, expected, f"x == a branch value changed for L={L} a={a} p={p}"
+      )
+
+    # Independent analytic peak for one eccentric point load with the peak inside the
+    # [a, L] segment: u* = sqrt((L^2 - a^2)/3), x* = L - u*,
+    # dmax = p*a*(L^2 - a^2)*u* / (9*L*EI). Pins the golden-section refinement bracket
+    # (a collapsed bracket returns a raw grid point ~3e-5 m off the true peak).
+    res = pele_calc_mcp.eng_beam_simply_supported({
+        "span_m": 4.0,
+        "elastic_modulus_GPa": 200.0,
+        "second_moment_of_area_cm4": 5000.0,
+        "point_loads": [{"magnitude_kN": 7.0, "position_m": 1.3}],
+    })
+    self.assertAlmostEqual(res["reaction_left_kN"], 4.725, places=9)
+    self.assertAlmostEqual(res["reaction_right_kN"], 2.275, places=9)
+    self.assertAlmostEqual(res["max_moment_kNm"], 6.1425, places=9)
+    self.assertAlmostEqual(res["max_moment_position_m"], 1.3, places=9)
+    self.assertAlmostEqual(res["max_deflection_position_m"], 1.8159670332158444, places=6)
+    self.assertAlmostEqual(res["max_deflection_mm"], 0.7900193249099986, places=6)
+    self.assertTrue(res["dual_method_check"]["verified"])
 
   def test_geotech_and_settlement_match_footing_mini_reference(self):
     d = json.load(open(os.path.join(ROOT, "tasks", "footing-mini", "data", "footing.json")))
@@ -155,6 +269,50 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertEqual(res["rul_frame_8wide"][0], [10000.0] * 8)
     self.assertAlmostEqual(res["reference_scalar"], 0.008333333333333333, places=12)
 
+  def test_convert_units_batch_mode_single_round_trip(self):
+    # Batch mode converts many quantities in ONE tool call (fewer PELE model round trips)
+    # and must produce exactly the same numbers as the single-conversion path.
+    res = pele_calc_mcp.eng_convert_units({"batch": [
+        {"value": 10.0, "from_unit": "kip", "to_unit": "kN"},
+        {"value": 100.0, "from_unit": "C", "to_unit": "F"},
+        {"value": 1.0, "from_unit": "plf", "to_unit": "N/m"},
+    ]})
+    self.assertEqual(res["count"], 3)
+    self.assertEqual(len(res["results"]), 3)
+    self.assertAlmostEqual(res["results"][0]["value"], 44.482216, places=4)
+    self.assertAlmostEqual(res["results"][1]["value"], 212.0, places=6)
+    self.assertEqual(res["results"][1]["dimension"], "temperature")
+    self.assertAlmostEqual(res["results"][2]["value"], 14.593902937206362, places=6)
+    for item, exp in zip(res["results"], ({"value": 10.0, "from_unit": "kip", "to_unit": "kN"},
+                                          {"value": 100.0, "from_unit": "C", "to_unit": "F"},
+                                          {"value": 1.0, "from_unit": "plf", "to_unit": "N/m"})):
+      single = pele_calc_mcp.eng_convert_units(exp)
+      self.assertAlmostEqual(single["value"], item["value"], places=12)
+
+    # Single mode is untouched when batch is absent (batch=None is the same as absent).
+    single = pele_calc_mcp.eng_convert_units({"value": 10.0, "from_unit": "kip", "to_unit": "kN"})
+    self.assertNotIn("results", single)
+    self.assertAlmostEqual(single["value"], 44.482216, places=4)
+
+    # Empty or non-list batch must be rejected (not silently treated as zero conversions).
+    for bad in ([], "kip->kN", {"value": 1.0}):
+      with self.assertRaises(ValueError) as cm:
+        pele_calc_mcp.eng_convert_units({"batch": bad})
+      self.assertIn("non-empty list", str(cm.exception))
+
+    # A bad batch item names its own index and keeps the self-correcting unit hint.
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"batch": ["nope"]})
+    self.assertIn("batch[0] must be an object", str(cm.exception))
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"batch": [
+          {"value": 1.0, "from_unit": "m", "to_unit": "ft"},
+          {"value": 1.0, "from_unit": "kips", "to_unit": "kN"},
+      ]})
+    msg = str(cm.exception)
+    self.assertIn("batch[1]:", msg)
+    self.assertIn("did you mean 'kip'?", msg)
+
   def test_verify_numbers_tool(self):
     res = pele_calc_mcp.eng_verify_numbers({
         "got": {"a": 100.5, "ok": True},
@@ -162,6 +320,126 @@ class PeleCalcMCPTests(unittest.TestCase):
         "rel_tol": 0.01,
     })
     self.assertTrue(res["all_ok"])
+
+  def test_unit_errors_are_self_correcting(self):
+    # Ergonomic guidance: a bad token names the fix so one round trip suffices.
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": "kips", "to_unit": "kN"})
+    msg = str(cm.exception)
+    self.assertIn("unknown unit 'kips'", msg)
+    self.assertIn("did you mean 'kip'?", msg)
+    self.assertIn("valid units:", msg)
+
+    with self.assertRaises(ValueError) as cm2:
+      pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": "m", "to_unit": "zzz"})
+    msg2 = str(cm2.exception)
+    self.assertIn("unknown unit 'zzz'", msg2)
+    self.assertNotIn("did you mean", msg2)
+
+    with self.assertRaises(ValueError) as cm3:
+      pele_calc_mcp.eng_convert_units({"value": 5.0, "from_unit": "m", "to_unit": "kN"})
+    msg3 = str(cm3.exception)
+    self.assertIn("dimension mismatch: m (length) vs kN (force)", msg3)
+    self.assertIn("units compatible with m:", msg3)
+    self.assertIn("ft", msg3)
+
+    # Temperature tokens stay absolute-converted, not treated as unknown.
+    k2c = pele_calc_mcp.eng_convert_units({"value": 273.15, "from_unit": "K", "to_unit": "C"})
+    self.assertAlmostEqual(k2c["value"], 0.0, places=9)
+    self.assertEqual(k2c["dimension"], "temperature")
+
+  def test_input_guard_and_absolute_temperature_mutants(self):
+    # Exact zero must be rejected by _pos (kills LtE->Lt on the x <= 0.0 guard).
+    for lf in (0.0, -1.0):
+      with self.assertRaises(ValueError):
+        pele_calc_mcp.eng_diaphragm_lateral({
+            "span_L_m": 4.0, "depth_B_m": 2.0,
+            "total_shear_kN": 10.0, "load_factor": lf,
+        })
+
+    # Temperature handling requires BOTH tokens be temperature units
+    # (kills And->Or at the src/dst temperature guard). A mixed pair must report a
+    # self-correcting dimension mismatch, never "unknown unit 'C'" for a token the
+    # tool itself lists as valid (regression: temp/non-temp mix fell through to the
+    # unknown-unit path).
+    mixed = [
+        (("C", "m"), "C (temperature) vs m (length)", "units compatible with C: C, K, F"),
+        (("m", "C"), "m (length) vs C (temperature)", "ft"),
+        (("F", "kN"), "F (temperature) vs kN (force)", "units compatible with F: C, K, F"),
+    ]
+    for (src, dst), shape, hint in mixed:
+      with self.assertRaises(ValueError) as cm:
+        pele_calc_mcp.eng_convert_units({"value": 20.0, "from_unit": src, "to_unit": dst})
+      msg = str(cm.exception)
+      self.assertIn("dimension mismatch: " + shape, msg)
+      self.assertIn(hint, msg)
+      self.assertNotIn("unknown unit", msg)
+
+    # A genuinely unknown token is still named even when the other side is a
+    # temperature unit (the hint must point at the mistyped token, not at "C").
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"value": 20.0, "from_unit": "C", "to_unit": "zzz"})
+    self.assertIn("unknown unit 'zzz'", str(cm.exception))
+    self.assertNotIn("unknown unit 'C'", str(cm.exception))
+
+    # Exact absolute-temperature conversions pin every +/- literal in both
+    # affine branches (kills Add<->Sub on the 273.15 and 32.0 offsets).
+    temp_cases = [
+        (20.0, "C", "K", 293.15),
+        (20.0, "K", "K", 20.0),
+        (32.0, "F", "K", 273.15),
+        (273.15, "K", "F", 32.0),
+        (20.0, "C", "C", 20.0),
+        (212.0, "F", "C", 100.0),
+    ]
+    for value, src, dst, expected in temp_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": value, "from_unit": src, "to_unit": dst})
+      self.assertEqual(res["dimension"], "temperature")
+      self.assertAlmostEqual(res["value"], expected, places=9)
+
+    # Point-load bounds: position 0.0 is legal (kills Lt->LtE on a < 0.0),
+    # while out-of-range positions must raise (kills Or->And on a < 0.0 or a > L).
+    base = {"span_m": 4.0, "elastic_modulus_GPa": 200.0, "second_moment_of_area_cm4": 5000.0}
+    at_support = pele_calc_mcp.eng_beam_simply_supported(
+        dict(base, point_loads=[{"magnitude_kN": 10.0, "position_m": 0.0}])
+    )
+    self.assertAlmostEqual(at_support["reaction_left_kN"], 10.0, places=6)
+    self.assertAlmostEqual(at_support["reaction_right_kN"], 0.0, places=6)
+    at_tip = pele_calc_mcp.eng_beam_simply_supported(
+        dict(base, point_loads=[{"magnitude_kN": 10.0, "position_m": 4.0}])
+    )
+    self.assertAlmostEqual(at_tip["reaction_right_kN"], 10.0, places=6)
+    for bad_a in (-0.5, 4.5):
+      with self.assertRaises(ValueError):
+        pele_calc_mcp.eng_beam_simply_supported(
+            dict(base, point_loads=[{"magnitude_kN": 10.0, "position_m": bad_a}])
+        )
+
+  def test_mep_cooling_mini_and_shoring_mini_graders(self):
+    import tempfile
+
+    for task_name, expected_checks in (("mep-cooling-mini", 17), ("shoring-mini", 14)):
+      mod = _load_grader(task_name)
+      ref = mod.reference()
+      with tempfile.TemporaryDirectory() as wd:
+        out_dir = os.path.join(wd, "output")
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
+          json.dump(ref, fh)
+        with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
+          fh.write(f"# {task_name} Engineering Report\n\n" + ("Verified calculation summary. " * 20))
+        g_ok = mod.grade(wd)
+        self.assertEqual(len(g_ok["checks"]), expected_checks)
+        self.assertEqual(g_ok["score"], 1.0, g_ok)
+
+        bad = dict(ref)
+        first_num = next(k for k, v in bad.items() if isinstance(v, float))
+        bad[first_num] = ref[first_num] * 2.0 + 10.0
+        with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
+          json.dump(bad, fh)
+        g_bad = mod.grade(wd)
+        self.assertFalse(g_bad["checks"][first_num])
+        self.assertLess(g_bad["score"], 1.0)
 
 
 if __name__ == "__main__":

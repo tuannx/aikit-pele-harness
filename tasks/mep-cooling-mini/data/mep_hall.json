@@ -1,0 +1,27 @@
+{
+  "project": "Data Hall A - Chilled Water Loop & Fire Barrier Check",
+  "cooling": {
+    "num_racks": 48,
+    "kw_per_rack": 18.5,
+    "misc_heat_gain_kW": 22.0,
+    "design_safety_factor": 1.15,
+    "supply_temp_C": 7.0,
+    "return_temp_C": 14.5,
+    "cp_kJ_kgK": 4.186,
+    "density_kg_m3": 998.2,
+    "viscosity_Pa_s": 0.001002
+  },
+  "pipe": {
+    "internal_diameter_m": 0.20,
+    "equivalent_length_m": 140.0,
+    "roughness_m": 0.000045,
+    "minor_and_coil_head_m": 11.5,
+    "pump_efficiency": 0.78,
+    "max_velocity_m_s": 2.5
+  },
+  "fire_barrier": {
+    "standard": "ASTM E119",
+    "duration_minutes": 120.0,
+    "initial_temp_C": 20.0
+  }
+}

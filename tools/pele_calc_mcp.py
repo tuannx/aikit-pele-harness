@@ -79,6 +79,20 @@ UNIT_INDEX = {
     for unit, factor in table.items()
 }
 
+TEMPERATURE_UNITS = ("C", "K", "F")
+VALID_UNIT_TOKENS = sorted(UNIT_INDEX) + list(TEMPERATURE_UNITS)
+
+
+def _unknown_unit_error(tok):
+  """Actionable ValueError naming valid unit tokens (one round trip to recover)."""
+  want = tok.lower().rstrip("s")
+  near = [u for u in VALID_UNIT_TOKENS if u.lower().rstrip("s") == want]
+  hint = f"did you mean {near[0]!r}? " if near else ""
+  return ValueError(
+      f"unknown unit {tok!r}; {hint}"
+      f"valid units: {', '.join(VALID_UNIT_TOKENS)}"
+  )
+
 
 def _fin(val, name):
   x = float(val)
@@ -102,21 +116,58 @@ def _nonneg(val, name):
 
 
 def eng_convert_units(args):
+  batch = args.get("batch")
+  if batch is not None:
+    if not isinstance(batch, list) or not batch:
+      raise ValueError(
+          "batch must be a non-empty list of {value, from_unit, to_unit} objects"
+      )
+    results = []
+    for idx, item in enumerate(batch):
+      if not isinstance(item, dict):
+        raise ValueError(
+            f"batch[{idx}] must be an object with value, from_unit, to_unit"
+        )
+      try:
+        results.append(eng_convert_units(item))
+      except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"batch[{idx}]: {exc}") from exc
+    return {"results": results, "count": len(results)}
   value = _fin(args["value"], "value")
   src = str(args["from_unit"]).strip()
   dst = str(args["to_unit"]).strip()
-  if src in ("C", "K", "F") and dst in ("C", "K", "F"):
+  src_t = src in TEMPERATURE_UNITS
+  dst_t = dst in TEMPERATURE_UNITS
+  if src_t and dst_t:
     k = value + 273.15 if src == "C" else (value if src == "K" else (value - 32.0) * 5.0 / 9.0 + 273.15)
     out = k - 273.15 if dst == "C" else (k if dst == "K" else (k - 273.15) * 9.0 / 5.0 + 32.0)
     return {"value": out, "dimension": "temperature", "from_unit": src, "to_unit": dst}
-  if src not in UNIT_INDEX:
-    raise ValueError(f"unknown unit {src!r}")
-  if dst not in UNIT_INDEX:
-    raise ValueError(f"unknown unit {dst!r}")
+  # Temperature tokens are absolute-only, so they live outside UNIT_INDEX. A token
+  # that is neither is reported as unknown *before* any dimension comparison, so
+  # the self-correcting hint always names the token the caller actually mistyped.
+  if not src_t and src not in UNIT_INDEX:
+    raise _unknown_unit_error(src)
+  if not dst_t and dst not in UNIT_INDEX:
+    raise _unknown_unit_error(dst)
+  if src_t != dst_t:
+    # Never call a valid temperature token "unknown": report the same
+    # dimension-mismatch shape used for cross-group SI/US conversions.
+    d_src = "temperature" if src_t else UNIT_INDEX[src][0]
+    d_dst = "temperature" if dst_t else UNIT_INDEX[dst][0]
+    near = ", ".join(
+        TEMPERATURE_UNITS if src_t else sorted(UNIT_GROUPS[UNIT_INDEX[src][0]])
+    )
+    raise ValueError(
+        f"dimension mismatch: {src} ({d_src}) vs {dst} ({d_dst}); "
+        f"units compatible with {src}: {near}"
+    )
   d1, f1 = UNIT_INDEX[src]
   d2, f2 = UNIT_INDEX[dst]
   if d1 != d2:
-    raise ValueError(f"dimension mismatch: {src} ({d1}) vs {dst} ({d2})")
+    raise ValueError(
+        f"dimension mismatch: {src} ({d1}) vs {dst} ({d2}); "
+        f"units compatible with {src}: {', '.join(sorted(UNIT_GROUPS[d1]))}"
+    )
   return {
       "value": value * f1 / f2,
       "dimension": d1,
@@ -165,8 +216,11 @@ def eng_beam_simply_supported(args):
   def moment(x):
     m = ra * x - 0.5 * w * x * x
     for p, a in pts:
-      if x > a:
-        m -= p * (x - a)
+      # Comparison-free equivalent of `if x > a: m -= p * (x - a)`. At x == a the
+      # `>` -> `>=` mutant subtracts p * 0.0 == 0.0 and is bit-identical, i.e. an
+      # unkillable equivalent mutant; the `max` form removes that boundary operator
+      # from the mutation surface while returning identical floats for every x.
+      m -= p * max(0.0, x - a)
     return m
 
   # Exact candidate locations for max bending moment: supports, point loads, and zero-shear points.
@@ -694,15 +748,38 @@ HANDLERS = {
 TOOL_DEFS = [
     {
         "name": "eng_convert_units",
-        "description": "Exact SI <-> US Customary dimensional unit conversion with dimension-mismatch rejection.",
+        "description": (
+            "Exact SI <-> US Customary dimensional unit conversion with dimension-mismatch rejection; "
+            "temperatures C/K/F are converted as absolute temperatures. "
+            "Single conversion: pass value + from_unit + to_unit. "
+            "Batch (ONE call for many quantities, saves round trips): pass "
+            "batch=[{value, from_unit, to_unit}, ...] instead. Accepted tokens: "
+            + ", ".join(sorted(UNIT_INDEX))
+            + "; temperature: C, K, F. No guessing needed: pass one of these exact tokens."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "value": {"type": "number"},
                 "from_unit": {"type": "string"},
                 "to_unit": {"type": "string"},
+                "batch": {
+                    "type": "array",
+                    "description": (
+                        "Batch mode: list of {value, from_unit, to_unit} objects converted in one call."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "value": {"type": "number"},
+                            "from_unit": {"type": "string"},
+                            "to_unit": {"type": "string"},
+                        },
+                        "required": ["value", "from_unit", "to_unit"],
+                    },
+                },
             },
-            "required": ["value", "from_unit", "to_unit"],
+            "required": [],
         },
     },
     {
@@ -736,7 +813,15 @@ TOOL_DEFS = [
             "properties": {
                 "span_m": {"type": "number"},
                 "uniform_load_kN_per_m": {"type": "number"},
-                "point_loads": {"type": "array"},
+                "point_loads": {
+                    "type": "array",
+                    "description": "Downward point loads; position_m measured from the fixed end.",
+                    "items": {
+                        "type": "object",
+                        "properties": {"magnitude_kN": {"type": "number"}, "position_m": {"type": "number"}},
+                        "required": ["magnitude_kN", "position_m"],
+                    },
+                },
                 "elastic_modulus_GPa": {"type": "number"},
                 "second_moment_of_area_cm4": {"type": "number"},
             },
@@ -822,10 +907,26 @@ TOOL_DEFS = [
                 "net_pressure_kPa": {"type": "number"},
                 "width_B_m": {"type": "number"},
                 "poisson_ratio": {"type": "number"},
-                "influence_factor_Is": {"type": "number"},
+                "influence_factor_Is": {"type": "number", "description": "default 0.88."},
                 "elastic_modulus_Es_kPa": {"type": "number"},
-                "clay_layers": {"type": "array"},
-                "allowable_settlement_mm": {"type": "number"},
+                "clay_layers": {
+                    "type": "array",
+                    "description": "One object per clay sublayer, top down.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "thickness_m": {"type": "number"},
+                            "e0": {"type": "number"},
+                            "Cc": {"type": "number"},
+                            "Cr": {"type": "number", "description": "recompression index, default 0 (NC)."},
+                            "sigma0_kPa": {"type": "number", "description": "effective overburden at layer mid-depth."},
+                            "dsigma_kPa": {"type": "number", "description": "net stress increment from the footing."},
+                            "sigma_p_kPa": {"type": "number", "description": "preconsolidation pressure, defaults to sigma0."},
+                        },
+                        "required": ["thickness_m", "e0", "Cc", "sigma0_kPa", "dsigma_kPa"],
+                    },
+                },
+                "allowable_settlement_mm": {"type": "number", "description": "default 25."},
             },
             "required": ["net_pressure_kPa", "width_B_m", "poisson_ratio", "elastic_modulus_Es_kPa"],
         },
@@ -847,21 +948,54 @@ TOOL_DEFS = [
     },
     {
         "name": "eng_mep_hydraulics_cooling",
-        "description": "MEP cooling load (mode=cooling), pipe Darcy-Weisbach head loss/Reynolds (mode=pipe), or ASTM E119 fire curve (mode=fire_astm_e119).",
+        "description": (
+            "Unified MEP / fire calculator: pass mode plus ONLY that mode's args (one call, no guessing). "
+            "mode=cooling needs mass_flow_kg_s, delta_T_K (optional cp_kJ_kgK, density_kg_m3) -> "
+            "sensible_cooling_kW, TR, volumetric flow in m3_s / L_s / cfm / gpm. "
+            "mode=pipe needs diameter_m, length_m, velocity_m_s (optional density_kg_m3, viscosity_Pa_s, "
+            "roughness_m) -> Reynolds, regime, Darcy f (Haaland), head_loss_m, pressure_drop_kPa. "
+            "mode=fire_astm_e119 needs time_hours OR time_minutes (optional t0_C) -> temp_C, temp_F."
+        ),
         "inputSchema": {
             "type": "object",
-            "properties": {"mode": {"type": "string"}},
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["cooling", "pipe", "fire_astm_e119"],
+                    "description": "Which sub-calculation to run; selects the required args below.",
+                },
+                "mass_flow_kg_s": {"type": "number", "description": "cooling: air/fluid mass flow rate."},
+                "delta_T_K": {"type": "number", "description": "cooling: temperature rise/drop."},
+                "cp_kJ_kgK": {"type": "number", "description": "cooling: specific heat, default 1.005 (air)."},
+                "density_kg_m3": {"type": "number", "description": "cooling/pipe: fluid density."},
+                "diameter_m": {"type": "number", "description": "pipe: internal diameter."},
+                "length_m": {"type": "number", "description": "pipe: pipe length."},
+                "velocity_m_s": {"type": "number", "description": "pipe: mean velocity."},
+                "viscosity_Pa_s": {"type": "number", "description": "pipe: dynamic viscosity, default 1.002e-3."},
+                "roughness_m": {"type": "number", "description": "pipe: absolute roughness, default 4.5e-5."},
+                "time_hours": {"type": "number", "description": "fire_astm_e119: exposure hours."},
+                "time_minutes": {"type": "number", "description": "fire_astm_e119: exposure minutes (instead of hours)."},
+                "t0_C": {"type": "number", "description": "fire_astm_e119: ambient start temperature, default 20 C."},
+            },
             "required": ["mode"],
         },
     },
     {
         "name": "eng_rul_broadcast_shim",
-        "description": "Scalar-to-8-wide arena broadcast shim for Issue #9 PELE rul-mcp-wasm engineering pack + exact reference scalar.",
+        "description": (
+            "Scalar-to-8-wide arena broadcast shim for Issue #9 PELE rul-mcp-wasm engineering pack + exact reference scalar. "
+            "scalar_args accepts an object keyed by the param names, or a list in this exact order: "
+            + "; ".join(f"{name}({', '.join(params)})" for name, (params, _) in sorted(RUL_SHIM_FORMULAS.items()))
+            + ". Returns rul_frame_8wide (8 lanes per param) and reference_scalar."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "function_name": {"type": "string"},
-                "scalar_args": {"type": ["array", "object"]},
+                "function_name": {"type": "string", "enum": sorted(RUL_SHIM_FORMULAS)},
+                "scalar_args": {
+                    "type": ["array", "object"],
+                    "description": "Object of param->value, or positional list in the documented order.",
+                },
             },
             "required": ["function_name", "scalar_args"],
         },

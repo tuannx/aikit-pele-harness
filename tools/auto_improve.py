@@ -414,6 +414,7 @@ def build_alien_harness_live_cmd(
       "--workspace", str(wt_dir),
       "--db", db,
       "--allow-write", "--allow-bash",
+      "--max-turns", "64",
       "--sandbox", "auto",
       "--trust-repo-hooks",
       "--mcp-stdio", f"pele-calc={py} {wt_dir / 'tools' / 'pele_calc_mcp.py'}",
@@ -424,6 +425,34 @@ def build_alien_harness_live_cmd(
     cmd += ["--api-base", api_base]
   if DEFAULT_PIT_FLAKY_MCP.is_file():
     cmd += ["--mcp-stdio", f"pit-flaky={py} {DEFAULT_PIT_FLAKY_MCP}"]
+  return cmd
+
+
+def build_alien_harness_reviewer_cmd(
+    ah: str,
+    wt_dir: Path,
+    db: str,
+    provider: str,
+    model: str,
+    api_dialect: str,
+    api_base: str,
+    key_env: str,
+) -> list[str]:
+  """Builds a fresh, read-only independent reviewer alien-harness RPC command (no write/bash)."""
+  cmd = [
+      ah, "--mode", "rpc", "--live-llm",
+      "--provider", provider,
+      "--model", model,
+      "--api-key-env", key_env,
+      "--workspace", str(wt_dir),
+      "--db", db,
+      "--max-turns", "8",
+      "--sandbox", "auto",
+  ]
+  if api_dialect:
+    cmd += ["--api-dialect", api_dialect]
+  if api_base:
+    cmd += ["--api-base", api_base]
   return cmd
 
 

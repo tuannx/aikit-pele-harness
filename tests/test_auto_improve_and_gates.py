@@ -178,6 +178,36 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertIn("conservative-repair", prompt)
     self.assertIn("9000 bps", prompt)
 
+  def test_independent_reviewer_verdict_and_readonly_cmd(self):
+    import pele_improve_loop  # noqa: E402
+    from pathlib import Path
+    # Approve only on strict JSON APPROVE with empty blocking_issues
+    ok, msg = pele_improve_loop.parse_review_verdict(
+        '```json\n{"verdict": "APPROVE", "summary": "Clean test additions", "blocking_issues": []}\n```'
+    )
+    self.assertTrue(ok, msg)
+    self.assertIn("Clean", msg)
+    # Fail-closed on REQUEST_CHANGES, blocking_issues, or non-JSON
+    ok2, _ = pele_improve_loop.parse_review_verdict(
+        '{"verdict": "REQUEST_CHANGES", "summary": "Weakened check", "blocking_issues": ["line 42"]}'
+    )
+    self.assertFalse(ok2)
+    ok3, _ = pele_improve_loop.parse_review_verdict(
+        '{"verdict": "APPROVE", "summary": "ok", "blocking_issues": ["blocker"]}'
+    )
+    self.assertFalse(ok3)
+    ok4, _ = pele_improve_loop.parse_review_verdict("looks good to me")
+    self.assertFalse(ok4)
+    # Reviewer CLI must be strictly read-only (no --allow-write, no --allow-bash)
+    rcmd = auto_improve.build_alien_harness_reviewer_cmd(
+        "/usr/local/bin/alien-harness", Path("/tmp/wt"), "/tmp/db",
+        "deepseek", "deepseek-flash", "openai", "http://127.0.0.1:9999/v1", "DEEPSEEK_API_KEY",
+    )
+    self.assertNotIn("--allow-write", rcmd)
+    self.assertNotIn("--allow-bash", rcmd)
+    self.assertIn("--max-turns", rcmd)
+    self.assertGreaterEqual(len(pele_improve_loop.AUTO_PIT_CASCADE), 4)
+
 
 if __name__ == "__main__":
   unittest.main()
