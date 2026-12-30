@@ -234,6 +234,54 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertAlmostEqual(k2c["value"], 0.0, places=9)
     self.assertEqual(k2c["dimension"], "temperature")
 
+  def test_input_guard_and_absolute_temperature_mutants(self):
+    # Exact zero must be rejected by _pos (kills LtE->Lt on the x <= 0.0 guard).
+    for lf in (0.0, -1.0):
+      with self.assertRaises(ValueError):
+        pele_calc_mcp.eng_diaphragm_lateral({
+            "span_L_m": 4.0, "depth_B_m": 2.0,
+            "total_shear_kN": 10.0, "load_factor": lf,
+        })
+
+    # Temperature handling requires BOTH tokens be temperature units
+    # (kills And->Or at the src/dst temperature guard).
+    for src, dst in (("C", "m"), ("m", "C"), ("F", "kN")):
+      with self.assertRaises(ValueError):
+        pele_calc_mcp.eng_convert_units({"value": 20.0, "from_unit": src, "to_unit": dst})
+
+    # Exact absolute-temperature conversions pin every +/- literal in both
+    # affine branches (kills Add<->Sub on the 273.15 and 32.0 offsets).
+    temp_cases = [
+        (20.0, "C", "K", 293.15),
+        (20.0, "K", "K", 20.0),
+        (32.0, "F", "K", 273.15),
+        (273.15, "K", "F", 32.0),
+        (20.0, "C", "C", 20.0),
+        (212.0, "F", "C", 100.0),
+    ]
+    for value, src, dst, expected in temp_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": value, "from_unit": src, "to_unit": dst})
+      self.assertEqual(res["dimension"], "temperature")
+      self.assertAlmostEqual(res["value"], expected, places=9)
+
+    # Point-load bounds: position 0.0 is legal (kills Lt->LtE on a < 0.0),
+    # while out-of-range positions must raise (kills Or->And on a < 0.0 or a > L).
+    base = {"span_m": 4.0, "elastic_modulus_GPa": 200.0, "second_moment_of_area_cm4": 5000.0}
+    at_support = pele_calc_mcp.eng_beam_simply_supported(
+        dict(base, point_loads=[{"magnitude_kN": 10.0, "position_m": 0.0}])
+    )
+    self.assertAlmostEqual(at_support["reaction_left_kN"], 10.0, places=6)
+    self.assertAlmostEqual(at_support["reaction_right_kN"], 0.0, places=6)
+    at_tip = pele_calc_mcp.eng_beam_simply_supported(
+        dict(base, point_loads=[{"magnitude_kN": 10.0, "position_m": 4.0}])
+    )
+    self.assertAlmostEqual(at_tip["reaction_right_kN"], 10.0, places=6)
+    for bad_a in (-0.5, 4.5):
+      with self.assertRaises(ValueError):
+        pele_calc_mcp.eng_beam_simply_supported(
+            dict(base, point_loads=[{"magnitude_kN": 10.0, "position_m": bad_a}])
+        )
+
   def test_mep_cooling_mini_and_shoring_mini_graders(self):
     import tempfile
 
