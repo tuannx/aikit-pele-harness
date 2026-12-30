@@ -89,6 +89,39 @@ class PeleCalcMCPTests(unittest.TestCase):
       self.assertAlmostEqual(res["value"], expected, places=6)
       self.assertAlmostEqual(res["si_value"], expected, places=6)
 
+    # Power group: 1 BTU/h = 1055.05585262 J / 3600 s, 1 refrigeration ton = 3516.85 W.
+    # Both literals are exact so Div<->Mult on the BTU/h divisor (the surviving
+    # tools/pele_calc_mcp.py:68 mutant) cannot pass.
+    power_cases = [
+        ("BTU/h", 0.2930710701722222),
+        ("ton_ref", 3516.8528420667),
+        ("kW", 1000.0),
+    ]
+    for unit, expected in power_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "W"})
+      self.assertEqual(res["dimension"], "power")
+      self.assertAlmostEqual(res["value"], expected, places=9)
+      self.assertAlmostEqual(res["si_value"], expected, places=9)
+    back_p = pele_calc_mcp.eng_convert_units({"value": 0.2930710701722222, "from_unit": "W", "to_unit": "BTU/h"})
+    self.assertAlmostEqual(back_p["value"], 1.0, places=9)
+
+    # Flow group: 1 cfm = 0.3048**3 / 60 m3/s, 1 gpm = 0.003785411784 / 60 m3/s,
+    # 1 m3/h = 1/3600 m3/s. These were the remaining untested Div->Mult sites in
+    # the conversion table, so they are pinned with exact published SI literals.
+    flow_cases = [
+        ("L/s", 0.001),
+        ("m3/h", 0.0002777777777777778),
+        ("cfm", 0.0004719474432),
+        ("gpm", 6.30901964e-05),
+    ]
+    for unit, expected in flow_cases:
+      res = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": unit, "to_unit": "m3/s"})
+      self.assertEqual(res["dimension"], "flow")
+      self.assertAlmostEqual(res["value"], expected, places=12)
+      self.assertAlmostEqual(res["si_value"], expected, places=12)
+    fwd = pele_calc_mcp.eng_convert_units({"value": 1.0, "from_unit": "m3/s", "to_unit": "m3/h"})
+    self.assertAlmostEqual(fwd["value"], 3600.0, places=9)
+
     # Reverse direction (canonical SI -> US customary) pins the division, not only the product.
     back = pele_calc_mcp.eng_convert_units({"value": 14.593902937206362, "from_unit": "N/m", "to_unit": "plf"})
     self.assertAlmostEqual(back["value"], 1.0, places=9)
@@ -325,10 +358,29 @@ class PeleCalcMCPTests(unittest.TestCase):
         })
 
     # Temperature handling requires BOTH tokens be temperature units
-    # (kills And->Or at the src/dst temperature guard).
-    for src, dst in (("C", "m"), ("m", "C"), ("F", "kN")):
-      with self.assertRaises(ValueError):
+    # (kills And->Or at the src/dst temperature guard). A mixed pair must report a
+    # self-correcting dimension mismatch, never "unknown unit 'C'" for a token the
+    # tool itself lists as valid (regression: temp/non-temp mix fell through to the
+    # unknown-unit path).
+    mixed = [
+        (("C", "m"), "C (temperature) vs m (length)", "units compatible with C: C, K, F"),
+        (("m", "C"), "m (length) vs C (temperature)", "ft"),
+        (("F", "kN"), "F (temperature) vs kN (force)", "units compatible with F: C, K, F"),
+    ]
+    for (src, dst), shape, hint in mixed:
+      with self.assertRaises(ValueError) as cm:
         pele_calc_mcp.eng_convert_units({"value": 20.0, "from_unit": src, "to_unit": dst})
+      msg = str(cm.exception)
+      self.assertIn("dimension mismatch: " + shape, msg)
+      self.assertIn(hint, msg)
+      self.assertNotIn("unknown unit", msg)
+
+    # A genuinely unknown token is still named even when the other side is a
+    # temperature unit (the hint must point at the mistyped token, not at "C").
+    with self.assertRaises(ValueError) as cm:
+      pele_calc_mcp.eng_convert_units({"value": 20.0, "from_unit": "C", "to_unit": "zzz"})
+    self.assertIn("unknown unit 'zzz'", str(cm.exception))
+    self.assertNotIn("unknown unit 'C'", str(cm.exception))
 
     # Exact absolute-temperature conversions pin every +/- literal in both
     # affine branches (kills Add<->Sub on the 273.15 and 32.0 offsets).

@@ -136,14 +136,31 @@ def eng_convert_units(args):
   value = _fin(args["value"], "value")
   src = str(args["from_unit"]).strip()
   dst = str(args["to_unit"]).strip()
-  if src in TEMPERATURE_UNITS and dst in TEMPERATURE_UNITS:
+  src_t = src in TEMPERATURE_UNITS
+  dst_t = dst in TEMPERATURE_UNITS
+  if src_t and dst_t:
     k = value + 273.15 if src == "C" else (value if src == "K" else (value - 32.0) * 5.0 / 9.0 + 273.15)
     out = k - 273.15 if dst == "C" else (k if dst == "K" else (k - 273.15) * 9.0 / 5.0 + 32.0)
     return {"value": out, "dimension": "temperature", "from_unit": src, "to_unit": dst}
-  if src not in UNIT_INDEX:
+  # Temperature tokens are absolute-only, so they live outside UNIT_INDEX. A token
+  # that is neither is reported as unknown *before* any dimension comparison, so
+  # the self-correcting hint always names the token the caller actually mistyped.
+  if not src_t and src not in UNIT_INDEX:
     raise _unknown_unit_error(src)
-  if dst not in UNIT_INDEX:
+  if not dst_t and dst not in UNIT_INDEX:
     raise _unknown_unit_error(dst)
+  if src_t != dst_t:
+    # Never call a valid temperature token "unknown": report the same
+    # dimension-mismatch shape used for cross-group SI/US conversions.
+    d_src = "temperature" if src_t else UNIT_INDEX[src][0]
+    d_dst = "temperature" if dst_t else UNIT_INDEX[dst][0]
+    near = ", ".join(
+        TEMPERATURE_UNITS if src_t else sorted(UNIT_GROUPS[UNIT_INDEX[src][0]])
+    )
+    raise ValueError(
+        f"dimension mismatch: {src} ({d_src}) vs {dst} ({d_dst}); "
+        f"units compatible with {src}: {near}"
+    )
   d1, f1 = UNIT_INDEX[src]
   d2, f2 = UNIT_INDEX[dst]
   if d1 != d2:
