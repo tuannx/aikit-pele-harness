@@ -1,0 +1,23 @@
+{
+  "width_B_m": 2.5,
+  "length_L_m": 2.5,
+  "depth_m": 1.2,
+  "column_load_kN": 1125.0,
+  "soil": {
+    "cohesion_kPa": 10.0,
+    "friction_angle_deg": 30.0,
+    "unit_weight_kN_m3": 18.5,
+    "poisson_ratio": 0.30,
+    "influence_factor_Is": 0.88,
+    "elastic_modulus_Es_kPa": 28000.0
+  },
+  "clay_layer": {
+    "thickness_m": 2.0,
+    "e0": 0.90,
+    "Cc": 0.25,
+    "sigma0_kPa": 95.0,
+    "dsigma_kPa": 38.0
+  },
+  "required_fs_bearing": 3.0,
+  "allowable_settlement_mm": 50.0
+}

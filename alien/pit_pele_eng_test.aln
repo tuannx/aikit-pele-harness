@@ -1,0 +1,216 @@
+;;; alien/pit_pele_eng_test.aln -- Exhaustive unit, boundary, and mutation-killing suite
+;;; for alien/pele_eng_kernel.aln targeting >= 9000 bps alien-pit score (0 unviable).
+
+(import pele_eng_kernel :as eng)
+
+;; Assert condition ok and log failing check name to stderr on mismatch.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok
+    t
+    (progn
+      (print-err (cat "[FAIL] " name))
+      nil)))
+
+;; Assert EngRes is EngOk and within tight relative/absolute tolerance of want.
+(def- chk-ok-near ((name str) (r eng/EngRes) (want f64) (tol f64)) -> bool !io
+  (match r
+    ((eng/EngErr e) (chk (cat name " unexpected Err: " e) nil))
+    ((eng/EngOk got)
+     (let* ((diff (if (f64< got want) (f64- want got) (f64- got want)))
+            (ok (and (eng/eng-finite-p got) (not (f64< tol diff)))))
+       (chk (cat name " got=" (str got) " want=" (str want)) ok)))))
+
+;; Assert EngRes is EngErr.
+(def- chk-err ((name str) (r eng/EngRes)) -> bool !io
+  (match r
+    ((eng/EngErr _) t)
+    ((eng/EngOk v) (chk (cat name " expected Err, got " (str v)) nil))))
+
+;; Test finite/pos/nonneg guards and relative tolerance verification.
+(def- test-guards-and-tol () -> bool !io
+  (let* ((nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0)))
+    (and
+      (chk "fin-0" (eng/eng-finite-p 0.0))
+      (chk "fin-neg" (eng/eng-finite-p -42.5))
+      (chk "fin-nan" (not (eng/eng-finite-p nan)))
+      (chk "fin-inf" (not (eng/eng-finite-p inf)))
+      (chk "fin-ninf" (not (eng/eng-finite-p ninf)))
+      (chk "pos-ok" (eng/eng-pos-p 0.001))
+      (chk "pos-zero" (not (eng/eng-pos-p 0.0)))
+      (chk "pos-neg" (not (eng/eng-pos-p -1.0)))
+      (chk "pos-nan" (not (eng/eng-pos-p nan)))
+      (chk "nn-zero" (eng/eng-nonneg-p 0.0))
+      (chk "nn-pos" (eng/eng-nonneg-p 3.5))
+      (chk "nn-neg" (not (eng/eng-nonneg-p -0.0001)))
+      (chk "nn-nan" (not (eng/eng-nonneg-p nan)))
+      (chk-ok-near "relerr-pos" (eng/eng-rel-err 102.0 100.0) 0.02 1.0e-12)
+      (chk-ok-near "relerr-neg" (eng/eng-rel-err -98.0 -100.0) 0.02 1.0e-12)
+      (chk-ok-near "relerr-zero-ref" (eng/eng-rel-err 1.0e-10 0.0) 0.1 1.0e-9)
+      (chk-err "relerr-nan-got" (eng/eng-rel-err nan 1.0))
+      (chk-err "relerr-nan-ref" (eng/eng-rel-err 1.0 nan))
+      (chk "tol-exact-eq" (eng/eng-within-tol-p 101.0 100.0 0.01))
+      (chk "tol-fail" (not (eng/eng-within-tol-p 101.1 100.0 0.01)))
+      (chk "tol-neg-tol" (not (eng/eng-within-tol-p 100.0 100.0 -0.01)))
+      (chk "tol-nan-tol" (not (eng/eng-within-tol-p 100.0 100.0 nan)))
+      (chk "tol-nan" (not (eng/eng-within-tol-p nan 100.0 0.01))))))
+
+;; Test structural beam, bending stress, serviceability, and Euler buckling formulas.
+(def- test-structural () -> bool !io
+  (and
+    (chk-ok-near "beam-m-std" (eng/beam-uniform-max-moment 12.0 6.0) 54.0 1.0e-12)
+    (chk-ok-near "beam-m-zero-w" (eng/beam-uniform-max-moment 0.0 6.0) 0.0 1.0e-12)
+    (chk-err "beam-m-neg-w" (eng/beam-uniform-max-moment -1.0 6.0))
+    (chk-err "beam-m-zero-l" (eng/beam-uniform-max-moment 12.0 0.0))
+    (chk-ok-near "beam-udl-d"
+      (eng/beam-uniform-mid-deflection 10000.0 4.0 2.0e11 8.0e-6)
+      0.020833333333333332 1.0e-12)
+    (chk-ok-near "beam-udl-zero" (eng/beam-uniform-mid-deflection 0.0 4.0 2.0e11 8.0e-6) 0.0 1.0e-12)
+    (chk-err "beam-udl-bad-w" (eng/beam-uniform-mid-deflection -1.0 4.0 2.0e11 8.0e-6))
+    (chk-err "beam-udl-bad-l" (eng/beam-uniform-mid-deflection 10.0 0.0 2.0e11 8.0e-6))
+    (chk-err "beam-udl-bad-e" (eng/beam-uniform-mid-deflection 10.0 4.0 0.0 8.0e-6))
+    (chk-err "beam-udl-bad-i" (eng/beam-uniform-mid-deflection 10.0 4.0 2.0e11 0.0))
+    ;; Matches Issue #9 verified closed-form test case: P=10000, L=4, E=200e9, I=8e-6 -> 0.008333333333333333
+    (chk-ok-near "beam-pt-d"
+      (eng/beam-point-mid-deflection 10000.0 4.0 2.0e11 8.0e-6)
+      0.008333333333333333 1.0e-12)
+    (chk-ok-near "beam-pt-zero" (eng/beam-point-mid-deflection 0.0 4.0 2.0e11 8.0e-6) 0.0 1.0e-12)
+    (chk-err "beam-pt-bad-p" (eng/beam-point-mid-deflection -1.0 4.0 2.0e11 8.0e-6))
+    (chk-err "beam-pt-bad-l" (eng/beam-point-mid-deflection 10.0 0.0 2.0e11 8.0e-6))
+    (chk-err "beam-pt-bad-e" (eng/beam-point-mid-deflection 10.0 4.0 0.0 8.0e-6))
+    (chk-err "beam-pt-bad-i" (eng/beam-point-mid-deflection 10.0 4.0 2.0e11 0.0))
+    (chk-ok-near "sigma-pos" (eng/beam-bending-stress 50.0 0.15 0.0005) 15000.0 1.0e-9)
+    (chk-ok-near "sigma-neg-m" (eng/beam-bending-stress -50.0 0.15 0.0005) 15000.0 1.0e-9)
+    (chk-err "sigma-bad-m" (eng/beam-bending-stress (f64/ 0.0 0.0) 0.15 0.0005))
+    (chk-err "sigma-bad-c" (eng/beam-bending-stress 50.0 0.0 0.0005))
+    (chk-err "sigma-bad-i" (eng/beam-bending-stress 50.0 0.15 0.0))
+    (chk "serv-ok-eq" (eng/beam-serviceability-ok-p 10.0 3600.0 360.0))
+    (chk "serv-ok-neg" (eng/beam-serviceability-ok-p -9.5 3600.0 360.0))
+    (chk "serv-fail" (not (eng/beam-serviceability-ok-p 10.01 3600.0 360.0)))
+    (chk "serv-bad-l" (not (eng/beam-serviceability-ok-p 1.0 0.0 360.0)))
+    (chk "serv-bad-r" (not (eng/beam-serviceability-ok-p 1.0 3600.0 0.0)))
+    (chk "serv-bad-d" (not (eng/beam-serviceability-ok-p (f64/ 0.0 0.0) 3600.0 360.0)))
+    (chk-ok-near "euler-std" (eng/column-euler-buckling 200.0e9 1.0e-5 1.0 4.0) 1233700.5501361698 1.0e-4)
+    (chk-ok-near "euler-k2" (eng/column-euler-buckling 200.0e9 1.0e-5 2.0 4.0) 308425.13753404245 1.0e-4)
+    (chk-err "euler-bad-e" (eng/column-euler-buckling 0.0 1.0e-5 1.0 4.0))
+    (chk-err "euler-bad-i" (eng/column-euler-buckling 200.0e9 0.0 1.0 4.0))
+    (chk-err "euler-bad-k" (eng/column-euler-buckling 200.0e9 1.0e-5 0.0 4.0))
+    (chk-err "euler-bad-l" (eng/column-euler-buckling 200.0e9 1.0e-5 1.0 0.0))))
+
+;; Test lateral diaphragm, seismic base shear clamping, and factor-of-safety checks.
+(def- test-lateral () -> bool !io
+  (and
+    (chk-ok-near "diaph-v-pos" (eng/diaphragm-unit-shear 240.0 40.0) 6.0 1.0e-12)
+    (chk-ok-near "diaph-v-neg" (eng/diaphragm-unit-shear -240.0 40.0) 6.0 1.0e-12)
+    (chk-err "diaph-v-bad-b" (eng/diaphragm-unit-shear 240.0 0.0))
+    (chk-err "diaph-v-nan" (eng/diaphragm-unit-shear (f64/ 0.0 0.0) 40.0))
+    (chk-ok-near "chord-pos" (eng/diaphragm-chord-force 1200.0 30.0) 40.0 1.0e-12)
+    (chk-ok-near "chord-neg" (eng/diaphragm-chord-force -1200.0 30.0) 40.0 1.0e-12)
+    (chk-err "chord-bad-b" (eng/diaphragm-chord-force 1200.0 0.0))
+    (chk-err "chord-nan" (eng/diaphragm-chord-force (f64/ 0.0 0.0) 30.0))
+    (chk-ok-near "seis-mid" (eng/seismic-base-shear 0.08 0.044 0.12 1000.0) 80.0 1.0e-12)
+    (chk-ok-near "seis-min-clamp" (eng/seismic-base-shear 0.02 0.044 0.12 1000.0) 44.0 1.0e-12)
+    (chk-ok-near "seis-max-clamp" (eng/seismic-base-shear 0.25 0.044 0.12 1000.0) 120.0 1.0e-12)
+    (chk-err "seis-inv-bounds" (eng/seismic-base-shear 0.08 0.15 0.10 1000.0))
+    (chk-err "seis-neg-cs" (eng/seismic-base-shear -0.01 0.04 0.12 1000.0))
+    (chk-err "seis-neg-min" (eng/seismic-base-shear 0.08 -0.01 0.12 1000.0))
+    (chk-err "seis-zero-max" (eng/seismic-base-shear 0.0 0.0 0.0 1000.0))
+    (chk-err "seis-zero-w" (eng/seismic-base-shear 0.08 0.04 0.12 0.0))
+    (chk "fs-eq" (eng/stability-fs-ok-p 300.0 100.0 3.0))
+    (chk "fs-pass" (eng/stability-fs-ok-p 350.0 100.0 3.0))
+    (chk "fs-fail" (not (eng/stability-fs-ok-p 299.0 100.0 3.0)))
+    (chk "fs-bad-cap" (not (eng/stability-fs-ok-p -10.0 100.0 3.0)))
+    (chk "fs-bad-dem" (not (eng/stability-fs-ok-p 300.0 0.0 3.0)))
+    (chk "fs-bad-min" (not (eng/stability-fs-ok-p 300.0 100.0 0.0)))))
+
+;; Test geotechnical earth pressure, bearing capacity, elastic & consolidation settlement.
+(def- test-geotech () -> bool !io
+  (and
+    ;; At phi = 30 deg: sin(30)=0.5 -> Ka = 1/3, Kp = 3
+    (chk-ok-near "ka-30" (eng/rankine-ka 30.0) 0.3333333333333333 1.0e-12)
+    (chk-ok-near "ka-0" (eng/rankine-ka 0.0) 1.0 1.0e-12)
+    (chk-err "ka-neg" (eng/rankine-ka -1.0))
+    (chk-err "ka-60" (eng/rankine-ka 60.0))
+    (chk-ok-near "kp-30" (eng/rankine-kp 30.0) 3.0 1.0e-12)
+    (chk-ok-near "kp-0" (eng/rankine-kp 0.0) 1.0 1.0e-12)
+    (chk-err "kp-neg" (eng/rankine-kp -0.5))
+    (chk-err "kp-60" (eng/rankine-kp 60.0))
+    ;; Undrained clay phi=0: Nc=5.14159..., Nq=1, Ng=0 -> qu = 50*5.14159265 + 20*1 = 277.07963
+    (chk-ok-near "qu-phi0" (eng/terzaghi-strip-qu 50.0 20.0 18.0 2.0 0.0) 277.07963267948966 1.0e-6)
+    ;; Drained sand c=0, q=18, gamma=18, B=2, phi=30 -> Nq=18.40112, Ng=22.4024 -> qu=18*18.40112+0.5*18*2*22.4024=734.46
+    (chk-ok-near "qu-phi30" (eng/terzaghi-strip-qu 0.0 18.0 18.0 2.0 30.0) 734.464 0.05)
+    ;; Combined c-phi soil exercises Nc for phi>0
+    (chk-ok-near "qu-cphi" (eng/terzaghi-strip-qu 10.0 18.0 18.0 2.0 30.0) 1035.86 0.1)
+    (chk-err "qu-bad-c" (eng/terzaghi-strip-qu -1.0 18.0 18.0 2.0 30.0))
+    (chk-err "qu-bad-q" (eng/terzaghi-strip-qu 0.0 -1.0 18.0 2.0 30.0))
+    (chk-err "qu-bad-g" (eng/terzaghi-strip-qu 0.0 18.0 -1.0 2.0 30.0))
+    (chk-err "qu-bad-b" (eng/terzaghi-strip-qu 0.0 18.0 18.0 0.0 30.0))
+    (chk-err "qu-bad-phi" (eng/terzaghi-strip-qu 0.0 18.0 18.0 2.0 60.0))
+    ;; Elastic settlement: q=150 kPa, B=2m, nu=0.3, Is=0.88, Es=30000 kPa -> 0.008008 m
+    (chk-ok-near "se-std" (eng/elastic-settlement 150.0 2.0 0.3 0.88 30000.0) 0.008008 1.0e-12)
+    (chk-ok-near "se-nu05" (eng/elastic-settlement 100.0 2.0 0.5 1.0 10000.0) 0.015 1.0e-12)
+    (chk-err "se-bad-q" (eng/elastic-settlement -1.0 2.0 0.3 0.88 30000.0))
+    (chk-err "se-bad-b" (eng/elastic-settlement 150.0 0.0 0.3 0.88 30000.0))
+    (chk-err "se-bad-nu-neg" (eng/elastic-settlement 150.0 2.0 -0.1 0.88 30000.0))
+    (chk-err "se-bad-nu-hi" (eng/elastic-settlement 150.0 2.0 0.51 0.88 30000.0))
+    (chk-err "se-bad-is" (eng/elastic-settlement 150.0 2.0 0.3 0.0 30000.0))
+    (chk-err "se-bad-es" (eng/elastic-settlement 150.0 2.0 0.3 0.88 0.0))
+    ;; 1D NC consolidation: Cc=0.3, H=4m, e0=1.0, sigma0=100, dsigma=900 -> (0.3*4/2)*log10(10)=0.6 m
+    (chk-ok-near "sc-std" (eng/consolidation-nc-settlement 0.3 4.0 1.0 100.0 900.0) 0.6 1.0e-12)
+    (chk-ok-near "sc-zero-ds" (eng/consolidation-nc-settlement 0.3 4.0 1.0 100.0 0.0) 0.0 1.0e-12)
+    (chk-err "sc-bad-cc" (eng/consolidation-nc-settlement -0.1 4.0 1.0 100.0 50.0))
+    (chk-err "sc-bad-h" (eng/consolidation-nc-settlement 0.3 0.0 1.0 100.0 50.0))
+    (chk-err "sc-bad-e0" (eng/consolidation-nc-settlement 0.3 4.0 -0.1 100.0 50.0))
+    (chk-err "sc-bad-s0" (eng/consolidation-nc-settlement 0.3 4.0 1.0 0.0 50.0))
+    (chk-err "sc-bad-ds" (eng/consolidation-nc-settlement 0.3 4.0 1.0 100.0 -5.0))))
+
+;; Test MEP hydraulics, cooling load, and ASTM E119 fire time-temperature curve.
+(def- test-mep-fire () -> bool !io
+  (and
+    (chk-ok-near "re-std" (eng/reynolds-number 1000.0 2.0 0.1 0.001) 200000.0 1.0e-9)
+    (chk-ok-near "re-zero-v" (eng/reynolds-number 1000.0 0.0 0.1 0.001) 0.0 1.0e-12)
+    (chk-err "re-bad-rho" (eng/reynolds-number 0.0 2.0 0.1 0.001))
+    (chk-err "re-bad-v" (eng/reynolds-number 1000.0 -1.0 0.1 0.001))
+    (chk-err "re-bad-d" (eng/reynolds-number 1000.0 2.0 0.0 0.001))
+    (chk-err "re-bad-mu" (eng/reynolds-number 1000.0 2.0 0.1 0.0))
+    ;; hf = 0.02 * (100 / 0.2) * (4 / 19.6133) = 2.0394324259558565 m
+    (chk-ok-near "dw-std" (eng/darcy-weisbach-headloss 0.02 100.0 0.2 2.0) 2.0394324259558565 1.0e-12)
+    (chk-ok-near "dw-zero" (eng/darcy-weisbach-headloss 0.0 100.0 0.2 2.0) 0.0 1.0e-12)
+    (chk-err "dw-bad-f" (eng/darcy-weisbach-headloss -0.01 100.0 0.2 2.0))
+    (chk-err "dw-bad-l" (eng/darcy-weisbach-headloss 0.02 -1.0 0.2 2.0))
+    (chk-err "dw-bad-d" (eng/darcy-weisbach-headloss 0.02 100.0 0.0 2.0))
+    (chk-err "dw-bad-v" (eng/darcy-weisbach-headloss 0.02 100.0 0.2 -1.0))
+    ;; Q = 10 kg/s * 4.186 kJ/(kg-K) * 5 K = 209.3 kW
+    (chk-ok-near "cool-std" (eng/sensible-cooling-kw 10.0 4.186 5.0) 209.3 1.0e-12)
+    (chk-ok-near "cool-zero" (eng/sensible-cooling-kw 0.0 4.186 5.0) 0.0 1.0e-12)
+    (chk-err "cool-bad-m" (eng/sensible-cooling-kw -1.0 4.186 5.0))
+    (chk-err "cool-bad-cp" (eng/sensible-cooling-kw 10.0 0.0 5.0))
+    (chk-err "cool-bad-dt" (eng/sensible-cooling-kw 10.0 4.186 -1.0))
+    ;; ASTM E119 at t=0 -> T0=20 C; at t=1 hr -> 20 + 750*(1-exp(-3.79553)) + 170.41 = 923.5567552246357 C
+    (chk-ok-near "e119-t0" (eng/astm-e119-temp-c 20.0 0.0) 20.0 1.0e-12)
+    (chk-ok-near "e119-t1h" (eng/astm-e119-temp-c 20.0 1.0) 923.5567552246357 1.0e-9)
+    (chk-err "e119-bad-t0" (eng/astm-e119-temp-c (f64/ 0.0 0.0) 1.0))
+    (chk-err "e119-bad-t" (eng/astm-e119-temp-c 20.0 -0.1))))
+
+;; Micro-benchmark loop validating repeatable kernel throughput.
+(def- bench-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((ok (and (eng/beam-serviceability-ok-p 9.0 3600.0 360.0)
+                   (eng/stability-fs-ok-p 300.0 100.0 3.0)
+                   (eng/eng-within-tol-p 100.5 100.0 0.01))))
+      (bench-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Standalone CLI entry point.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok (and (test-guards-and-tol) (test-structural) (test-lateral) (test-geotech) (test-mep-fire)))
+         (t0 (sys-time-ns))
+         (hits (bench-loop 0 2000 0))
+         (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+    (print (cat "[BENCH] pit_pele_eng_test 2000x hits=" (str hits) "/2000 elapsed=" (str us) " us"))
+    (if (and ok (fx= hits 2000))
+      (progn
+        (print "[PASS] pit_pele_eng_test: pele_eng_kernel unit & boundary suites passed")
+        0)
+      1)))

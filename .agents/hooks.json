@@ -1,0 +1,32 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "write|edit|write_file|edit_file|bash",
+        "hooks": [
+          {
+            "name": "pele-pre-safety-and-taint-guard",
+            "type": "command",
+            "command": "python3 tools/hooks_guard.py --pre",
+            "timeout_ms": 5000,
+            "fail_closed": true
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write|edit|write_file|edit_file",
+        "hooks": [
+          {
+            "name": "pele-post-python-syntax-check",
+            "type": "command",
+            "command": "python3 tools/hooks_guard.py --post",
+            "timeout_ms": 5000,
+            "fail_closed": true
+          }
+        ]
+      }
+    ]
+  }
+}

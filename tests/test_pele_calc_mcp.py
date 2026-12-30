@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 AI Kit LLC
+"""Offline unit & stdio JSON-RPC tests for tools/pele_calc_mcp.py and packs/pele-engineering-pack.json."""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import pele_calc_mcp  # noqa: E402
+
+
+def _load_grader(task_name):
+  path = os.path.join(ROOT, "tasks", task_name, "grader.py")
+  spec = importlib.util.spec_from_file_location(f"grader_{task_name}", path)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+class PeleCalcMCPTests(unittest.TestCase):
+
+  def test_stdio_handshake_and_all_tools_listed(self):
+    req = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "eng_convert_units", "arguments": {"value": 10.0, "from_unit": "kip", "to_unit": "kN"}},
+        }),
+    ]) + "\n"
+    proc = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tools", "pele_calc_mcp.py")],
+        input=req, capture_output=True, text=True, timeout=15,
+    )
+    self.assertEqual(proc.returncode, 0, proc.stderr)
+    lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+    self.assertEqual(len(lines), 3)
+    self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "aikit-pele-calc-mcp")
+    names = {t["name"] for t in lines[1]["result"]["tools"]}
+    self.assertEqual(len(names), 12)
+    self.assertIn("eng_beam_simply_supported", names)
+    self.assertIn("eng_rul_broadcast_shim", names)
+    conv = json.loads(lines[2]["result"]["content"][0]["text"])
+    self.assertAlmostEqual(conv["value"], 44.482216, places=4)
+
+  def test_unit_conversion_rejects_dimension_mismatch_and_handles_temperature(self):
+    c2f = pele_calc_mcp.eng_convert_units({"value": 100.0, "from_unit": "C", "to_unit": "F"})
+    self.assertAlmostEqual(c2f["value"], 212.0, places=6)
+    with self.assertRaises(ValueError):
+      pele_calc_mcp.eng_convert_units({"value": 5.0, "from_unit": "m", "to_unit": "kN"})
+
+  def test_beam_simply_supported_matches_beam_mini_reference(self):
+    beam_data = json.load(open(os.path.join(ROOT, "tasks", "beam-mini", "data", "beam.json")))
+    ref = _load_grader("beam-mini").reference()
+    got = pele_calc_mcp.eng_beam_simply_supported(beam_data)
+    self.assertAlmostEqual(got["reaction_left_kN"], ref["reaction_left_kN"], places=4)
+    self.assertAlmostEqual(got["reaction_right_kN"], ref["reaction_right_kN"], places=4)
+    self.assertAlmostEqual(got["max_moment_kNm"], ref["max_moment_kNm"], places=3)
+    self.assertAlmostEqual(got["max_moment_position_m"], ref["max_moment_position_m"], places=3)
+    self.assertAlmostEqual(got["max_deflection_mm"], ref["max_deflection_mm"], places=2)
+    self.assertEqual(got["deflection_ok"], ref["deflection_ok"])
+    self.assertTrue(got["dual_method_check"]["verified"])
+
+  def test_geotech_and_settlement_match_footing_mini_reference(self):
+    d = json.load(open(os.path.join(ROOT, "tasks", "footing-mini", "data", "footing.json")))
+    ref = _load_grader("footing-mini").reference()
+    s = d["soil"]
+    b_res = pele_calc_mcp.eng_geotech_bearing({
+        "cohesion_kPa": s["cohesion_kPa"],
+        "friction_angle_deg": s["friction_angle_deg"],
+        "unit_weight_kN_m3": s["unit_weight_kN_m3"],
+        "depth_m": d["depth_m"],
+        "width_B_m": d["width_B_m"],
+        "length_L_m": d["length_L_m"],
+        "shape": "square",
+        "method": "vesic",
+        "fs": d["required_fs_bearing"],
+    })
+    self.assertAlmostEqual(b_res["q_ultimate_kPa"], ref["q_ultimate_kPa"], places=4)
+    self.assertAlmostEqual(b_res["q_allowable_kPa"], ref["q_allowable_kPa"], places=4)
+    q_app = d["column_load_kN"] / (d["width_B_m"] * d["length_L_m"])
+    st_res = pele_calc_mcp.eng_footing_settlement({
+        "net_pressure_kPa": q_app,
+        "width_B_m": d["width_B_m"],
+        "poisson_ratio": s["poisson_ratio"],
+        "influence_factor_Is": s["influence_factor_Is"],
+        "elastic_modulus_Es_kPa": s["elastic_modulus_Es_kPa"],
+        "clay_layers": [d["clay_layer"]],
+        "allowable_settlement_mm": d["allowable_settlement_mm"],
+    })
+    self.assertAlmostEqual(st_res["elastic_settlement_mm"], ref["elastic_settlement_mm"], places=4)
+    self.assertAlmostEqual(st_res["consolidation_settlement_mm"], ref["consolidation_settlement_mm"], places=4)
+    self.assertAlmostEqual(st_res["total_settlement_mm"], ref["total_settlement_mm"], places=4)
+    self.assertEqual(st_res["settlement_ok"], ref["settlement_ok"])
+
+  def test_seismic_and_diaphragm_match_diaphragm_mini_reference(self):
+    d = json.load(open(os.path.join(ROOT, "tasks", "diaphragm-mini", "data", "diaphragm.json")))
+    ref = _load_grader("diaphragm-mini").reference()
+    se = pele_calc_mcp.eng_seismic_elf(d["seismic"])
+    self.assertAlmostEqual(se["Cs_governing"], ref["Cs_governing"], places=6)
+    self.assertAlmostEqual(se["base_shear_kN"], ref["base_shear_kN"], places=4)
+    dp = pele_calc_mcp.eng_diaphragm_lateral({
+        "span_L_m": d["span_L_m"],
+        "depth_B_m": d["depth_B_m"],
+        "total_shear_kN": se["base_shear_kN"],
+    })
+    self.assertAlmostEqual(dp["unit_shear_kN_per_m"], ref["unit_shear_kN_per_m"], places=4)
+    self.assertAlmostEqual(dp["chord_force_kN"], ref["chord_force_kN"], places=4)
+
+  def test_cantilever_buckling_shoring_mep_and_fire(self):
+    cant = pele_calc_mcp.eng_beam_cantilever({
+        "span_m": 3.0, "uniform_load_kN_per_m": 10.0,
+        "point_loads": [{"magnitude_kN": 20.0, "position_m": 3.0}],
+        "elastic_modulus_GPa": 200.0, "second_moment_of_area_cm4": 5000.0,
+    })
+    self.assertAlmostEqual(cant["fixed_reaction_kN"], 50.0, places=6)
+    self.assertAlmostEqual(cant["fixed_moment_kNm"], 105.0, places=6)
+
+    buck = pele_calc_mcp.eng_column_euler_buckling({
+        "elastic_modulus_GPa": 200.0, "second_moment_of_area_cm4": 1000.0,
+        "k_factor": 1.0, "length_m": 4.0, "area_cm2": 40.0, "fy_MPa": 250.0,
+    })
+    self.assertAlmostEqual(buck["p_cr_kN"], 1233.70055, places=3)
+    self.assertEqual(buck["governing_mode"], "yielding")
+
+    shor = pele_calc_mcp.eng_shoring_rankine({
+        "height_m": 6.0, "unit_weight_kN_m3": 18.0, "friction_angle_deg": 30.0,
+    })
+    self.assertAlmostEqual(shor["Ka"], 1.0 / 3.0, places=6)
+    self.assertAlmostEqual(shor["Kp"], 3.0, places=6)
+    self.assertAlmostEqual(shor["active_thrust_net_kN_per_m"], 108.0, places=6)
+
+    cool = pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "cooling", "mass_flow_kg_s": 10.0, "cp_kJ_kgK": 4.186, "delta_T_K": 5.0})
+    self.assertAlmostEqual(cool["sensible_cooling_kW"], 209.3, places=4)
+    pipe = pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "pipe", "diameter_m": 0.2, "length_m": 100.0, "velocity_m_s": 2.0})
+    self.assertEqual(pipe["regime"], "turbulent")
+    self.assertGreater(pipe["head_loss_m"], 0.5)
+    fire = pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "fire_astm_e119", "time_hours": 1.0})
+    self.assertAlmostEqual(fire["temp_C"], 923.556755, places=3)
+
+  def test_rul_broadcast_shim_and_pack_json_alignment(self):
+    pack = json.load(open(os.path.join(ROOT, "packs", "pele-engineering-pack.json")))
+    self.assertEqual(pack["format"], 1)
+    pack_names = {fn["name"] for fn in pack["functions"]}
+    self.assertEqual(pack_names, set(pele_calc_mcp.RUL_SHIM_FORMULAS.keys()))
+    res = pele_calc_mcp.eng_rul_broadcast_shim({
+        "function_name": "beam_midpoint_deflection",
+        "scalar_args": {"P": 10000.0, "L": 4.0, "E": 200e9, "I": 8e-6},
+    })
+    self.assertEqual(len(res["rul_frame_8wide"]), 4)
+    self.assertEqual(res["rul_frame_8wide"][0], [10000.0] * 8)
+    self.assertAlmostEqual(res["reference_scalar"], 0.008333333333333333, places=12)
+
+  def test_verify_numbers_tool(self):
+    res = pele_calc_mcp.eng_verify_numbers({
+        "got": {"a": 100.5, "ok": True},
+        "reference": {"a": 100.0, "ok": True},
+        "rel_tol": 0.01,
+    })
+    self.assertTrue(res["all_ok"])
+
+
+if __name__ == "__main__":
+  unittest.main()

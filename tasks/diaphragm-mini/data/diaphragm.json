@@ -1,0 +1,15 @@
+{
+  "span_L_m": 36.0,
+  "depth_B_m": 18.0,
+  "seismic": {
+    "sds": 0.90,
+    "sd1": 0.45,
+    "R": 6.0,
+    "Ie": 1.0,
+    "T_sec": 0.45,
+    "tl_sec": 8.0,
+    "s1": 0.30,
+    "weight_kN": 4200.0
+  },
+  "allowable_unit_shear_kN_per_m": 25.0
+}

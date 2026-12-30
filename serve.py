@@ -103,7 +103,8 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
-code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
+code, not by hand; verify dimensional units (SI/US) and cross-check governing numbers with an independent equation or \
+balance check. Write each deliverable exactly where and in the format the task asks, then open it again to check \
 it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
 results.{mcp}"""
 
@@ -961,6 +962,7 @@ async def solve(session):
     spec = verify.spec_from_instruction(session.instruction, session.workdir)
     calls, rounds, checkpointed, last_prompt = 0, 0, False, 4000
     extra_granted = False  # VERIFY_EXTRA unlocks only after the verifier finds a gap
+    recent_calls = []  # doom-loop guard: (tool_name, args_json) signatures
     await session.log(
         f"verify={VERIFY} budget={MAX_CALLS}+{VERIFY_EXTRA if VERIFY else 0}"
         f" files={len(spec['files'])} dirs={len(spec['dirs'])}"
@@ -1099,6 +1101,15 @@ async def solve(session):
             f"{call['function']['name']} {call['function']['arguments'][:200]}"
         )
         content = await run_tool(session, call["function"], gateway)
+        sig = (call["function"]["name"], call["function"]["arguments"])
+        recent_calls.append(sig)
+        if len(recent_calls) > 6:
+          recent_calls.pop(0)
+        if len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
+          content += (
+              "\n[loop guard: identical tool call repeated 3 times; "
+              "change inputs, inspect files, or switch approach instead of repeating]"
+          )
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": content}
         )

@@ -96,6 +96,151 @@ class OfficeFormatTests(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(
           await verify.check(NoPythonSession("x", d, quiet=True), spec), [])
 
+  async def test_xlsx_formula_error_is_flagged_and_clean_passes(self):
+    with tempfile.TemporaryDirectory() as d:
+      bad = os.path.join(d, "calc.xlsx")
+      with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c t='e'><v>#DIV/0!</v></c></row></sheetData></worksheet>",
+        )
+      gaps = await verify.check(
+          LocalSession("x", d, quiet=True),
+          {"files": [bad], "dirs": [], "members": []},
+      )
+      self.assertTrue(any("#DIV/0!" in g for g in gaps), gaps)
+
+      good = os.path.join(d, "clean.xlsx")
+      with zipfile.ZipFile(good, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c><v>42.5</v></c></row></sheetData></worksheet>",
+        )
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [good], "dirs": [], "members": []},
+          ),
+          [],
+      )
+
+  async def test_json_malformed_nan_placeholder_and_py_syntax_flagged(self):
+    with tempfile.TemporaryDirectory() as d:
+      cases = [
+          ("bad.json", "{not valid", "not valid JSON"),
+          ("nan.json", '{"x": NaN}', "non-finite float"),
+          ("todo.json", '{"x": "TODO"}', "placeholder string"),
+          ("broken.py", "def f(:\n  pass\n", "Python syntax error"),
+      ]
+      for fname, body, needle in cases:
+        p = os.path.join(d, fname)
+        with open(p, "w") as fh:
+          fh.write(body)
+        gaps = await verify.check(
+            LocalSession("x", d, quiet=True),
+            {"files": [p], "dirs": [], "members": []},
+        )
+        self.assertTrue(any(needle in g for g in gaps), (fname, gaps))
+      good_py = os.path.join(d, "good.py")
+      with open(good_py, "w") as fh:
+        fh.write("def f(x):\n  return x + 1\n")
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [good_py], "dirs": [], "members": []},
+          ),
+          [],
+      )
+
+  async def test_dir_check_empty_and_nonempty_and_zip_all_missing_or_empty_member(self):
+    with tempfile.TemporaryDirectory() as d:
+      out = os.path.join(d, "output")
+      os.makedirs(out)
+      spec_dir = {"files": [], "dirs": [out + "/"], "members": []}
+      # n == 0 -> gap
+      gaps0 = await verify.check(LocalSession("x", d, quiet=True), spec_dir)
+      self.assertTrue(any("no non-empty" in g for g in gaps0), gaps0)
+      # n == 1 -> pass
+      with open(os.path.join(out, "a.txt"), "w") as fh:
+        fh.write("ok")
+      self.assertEqual(await verify.check(LocalSession("x", d, quiet=True), spec_dir), [])
+      # n == 2 -> pass
+      with open(os.path.join(out, "b.txt"), "w") as fh:
+        fh.write("ok2")
+      self.assertEqual(await verify.check(LocalSession("x", d, quiet=True), spec_dir), [])
+
+      # Zip with ALL requested members missing AND an empty member
+      zpath = os.path.join(d, "bundle.zip")
+      with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("zero.txt", "")
+      gaps_z = await verify.check(
+          LocalSession("x", d, quiet=True),
+          {"files": [zpath], "dirs": [], "members": ["a.json", "b.md"]},
+      )
+      self.assertTrue(any("a.json" in g for g in gaps_z), gaps_z)
+      self.assertTrue(any("empty files" in g for g in gaps_z), gaps_z)
+
+      # Non-zip regular file does not trigger zip member check
+      txt = os.path.join(d, "plain.txt")
+      with open(txt, "w") as fh:
+        fh.write("hello")
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [txt], "dirs": [], "members": ["other.json"]},
+          ),
+          [],
+      )
+
+  async def test_nopython_file_fallback_and_find_error_and_noisy_stdout(self):
+    class NoisySession(LocalSession):
+      async def exec(self, command, timeout_sec=120):
+        res = await super().exec(command, timeout_sec=timeout_sec)
+        res["output"] = "warning: banner line\n" + res["output"]
+        return res
+
+    class BrokenFindSession(NoPythonSession):
+      async def exec(self, command, timeout_sec=120):
+        if "find " in command:
+          return {"exit_code": 2, "output": "", "truncated": False, "timed_out": False}
+        return await super().exec(command, timeout_sec=timeout_sec)
+
+    with tempfile.TemporaryDirectory() as d:
+      f = os.path.join(d, "out.txt")
+      # No-python explicit file missing -> gap; then present -> pass
+      gaps_m = await verify.check(
+          NoPythonSession("x", d, quiet=True),
+          {"files": [f], "dirs": [], "members": []},
+      )
+      self.assertTrue(any("missing or empty" in g for g in gaps_m), gaps_m)
+      with open(f, "w") as fh:
+        fh.write("data")
+      self.assertEqual(
+          await verify.check(
+              NoPythonSession("x", d, quiet=True),
+              {"files": [f], "dirs": [], "members": []},
+          ),
+          [],
+      )
+      # Noisy stdout before JSON still parses last line
+      self.assertEqual(
+          await verify.check(
+              NoisySession("x", d, quiet=True),
+              {"files": [f], "dirs": [], "members": []},
+          ),
+          [],
+      )
+      # Broken find exit code reported clearly
+      gaps_bf = await verify.check(
+          BrokenFindSession("x", d, quiet=True),
+          {"files": [], "dirs": [d + "/"], "members": []},
+      )
+      self.assertTrue(any("could not be inspected" in g for g in gaps_bf), gaps_bf)
+
 
 if __name__ == "__main__":
   unittest.main()
