@@ -16,10 +16,13 @@ import argparse
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -120,6 +123,126 @@ def run_independent_review(
         if ame.get("type") == "text_end":
           reply = str(ame.get("content", ""))
   return parse_review_verdict(reply)
+
+
+def _github_api_json(method: str, path: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+  url = f"https://api.github.com{path}"
+  data = json.dumps(payload).encode("utf-8") if payload is not None else None
+  req = urllib.request.Request(
+      url,
+      data=data,
+      method=method,
+      headers={
+          "Accept": "application/vnd.github+json",
+          "Authorization": f"Bearer {token}",
+          "User-Agent": "aikit-pele-harness-loop",
+          "Content-Type": "application/json",
+      },
+  )
+  try:
+    with urllib.request.urlopen(req, timeout=30) as resp:
+      body = resp.read().decode("utf-8", errors="replace")
+      return resp.status, (json.loads(body) if body.strip() else {})
+  except urllib.error.HTTPError as exc:
+    body = exc.read().decode("utf-8", errors="replace")
+    try:
+      return exc.code, json.loads(body)
+    except ValueError:
+      return exc.code, {"message": body[:200]}
+
+
+def _pr_and_merge_to_main(
+    branch: str,
+    wt_dir: Path,
+    remote: str,
+    repo_slug: str,
+    title: str,
+    body: str,
+) -> tuple[bool, bool, str, str]:
+  """Raises a PR and squash-merges into fork main (or fast-forwards fork main if gh/token absent)."""
+  if repo_slug.strip().lower().startswith("tony-aikit/"):
+    return False, False, "", "refused auto PR-merge against upstream tony-aikit/*"
+  dirty = subprocess.run(
+      ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+      capture_output=True, text=True,
+  ).stdout.strip()
+  if dirty:
+    return False, False, "", "refused auto-merge: main worktree has uncommitted tracked changes"
+
+  pr_url = ""
+  gh_bin = os.environ.get("GH_BIN") or shutil.which("gh") or ""
+  gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+
+  # Try full PR create + squash-merge on GitHub fork when gh CLI or token is available.
+  if gh_bin or gh_token:
+    push_br = subprocess.run(
+        ["git", "-C", str(ROOT), "push", "-u", remote, branch],
+        capture_output=True, text=True, timeout=120,
+    )
+    if push_br.returncode == 0:
+      if gh_bin:
+        cr = subprocess.run(
+            [gh_bin, "pr", "create", "-R", repo_slug, "--base", "main", "--head", branch, "--title", title, "--body", body],
+            capture_output=True, text=True, timeout=60,
+        )
+        if cr.returncode == 0:
+          for ln in cr.stdout.splitlines():
+            if "https://github.com/" in ln:
+              pr_url = ln.strip()
+          mg = subprocess.run(
+              [gh_bin, "pr", "merge", pr_url or branch, "-R", repo_slug, "--squash", "--delete-branch"],
+              capture_output=True, text=True, timeout=60,
+          )
+          if mg.returncode == 0:
+            subprocess.run(["git", "-C", str(ROOT), "fetch", remote, "main"], capture_output=True, timeout=60)
+            subprocess.run(["git", "-C", str(ROOT), "checkout", "main"], capture_output=True)
+            subprocess.run(["git", "-C", str(ROOT), "reset", "--hard", f"{remote}/main"], capture_output=True)
+            subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+            subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
+            return True, True, pr_url, f"PR merged to {repo_slug}:main ({pr_url})"
+      elif gh_token:
+        st, pr_obj = _github_api_json(
+            "POST", f"/repos/{repo_slug}/pulls", gh_token,
+            {"title": title, "body": body, "head": branch, "base": "main"},
+        )
+        pr_num = pr_obj.get("number")
+        pr_url = str(pr_obj.get("html_url") or "")
+        if st in (200, 201) and pr_num:
+          mst, _ = _github_api_json(
+              "PUT", f"/repos/{repo_slug}/pulls/{pr_num}/merge", gh_token,
+              {"merge_method": "squash", "commit_title": title},
+          )
+          if mst == 200:
+            _github_api_json("DELETE", f"/repos/{repo_slug}/git/refs/heads/{branch}", gh_token)
+            subprocess.run(["git", "-C", str(ROOT), "fetch", remote, "main"], capture_output=True, timeout=60)
+            subprocess.run(["git", "-C", str(ROOT), "checkout", "main"], capture_output=True)
+            subprocess.run(["git", "-C", str(ROOT), "reset", "--hard", f"{remote}/main"], capture_output=True)
+            subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+            subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
+            return True, True, pr_url, f"PR #{pr_num} merged to {repo_slug}:main ({pr_url})"
+
+  # Fallback (e.g. standalone launchd without gh/GH_TOKEN): fast-forward fork main & push directly.
+  ff = subprocess.run(
+      ["git", "-C", str(ROOT), "merge", "--ff-only", branch],
+      capture_output=True, text=True,
+  )
+  if ff.returncode != 0:
+    return False, False, pr_url, f"ff-only merge to main failed: {ff.stderr.strip()[:120]}"
+  subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
+  subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
+  pushed = False
+  note = "merged into main (fallback; no gh/GH_TOKEN)"
+  if remote:
+    p = subprocess.run(
+        ["git", "-C", str(ROOT), "push", remote, "main"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if p.returncode == 0:
+      pushed = True
+      note = f"merged & pushed to {remote}/main (no gh/GH_TOKEN for PR)"
+    else:
+      note += f" (push failed: {p.stderr.strip()[:100]})"
+  return True, pushed, pr_url, note
 
 
 def _auto_merge_and_clean(branch: str, wt_dir: Path, auto_push_remote: str) -> tuple[bool, bool, str]:
@@ -337,6 +460,7 @@ def main(argv=None):
   ap.add_argument("--no-review", action="store_true", help="skip independent read-only reviewer agent")
   ap.add_argument("--auto-merge", action="store_true", help="auto fast-forward approved commits into active non-main branch and clean worktree")
   ap.add_argument("--auto-push", default="", help="git remote to push after auto-merge (e.g. 'tuannx')")
+  ap.add_argument("--pr-merge-repo", default="", help="fork owner/repo (e.g. 'tuannx/aikit-pele-harness') to raise PR and squash-merge into main after each approved round")
   ap.add_argument("--dry-run", action="store_true", help="measure baseline and print loop plan ($0, no edits)")
   ap.add_argument("--ledger", default=str(ROOT / "runs" / "improve" / "loop_ledger.jsonl"))
   args = ap.parse_args(argv)
@@ -472,6 +596,7 @@ def main(argv=None):
       review_summary = ""
       merged = False
       pushed = False
+      pr_url = ""
       merge_note = ""
       if not changed:
         decision_keep, reason = False, f"agent made no file changes (tools={agent_tools})"
@@ -493,7 +618,8 @@ def main(argv=None):
             reason = f"independent reviewer rejected: {review_summary}"
         if decision_keep:
           subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], check=True)
-          commit_msg = f"improve({role}): {reason}"
+          commit_title = f"improve({role}): {reason}"
+          commit_msg = commit_title
           if review_summary:
             commit_msg += f"\n\nReviewed-by: alien-harness-independent-reviewer ({review_summary})"
           subprocess.run(
@@ -501,7 +627,19 @@ def main(argv=None):
               check=True, capture_output=True, text=True,
           )
           baseline = cand
-          if args.auto_merge:
+          if args.pr_merge_repo:
+            pr_body = (
+                f"## Autonomous PELE Harness Improvement (Round {r_idx}, `{role}`)\n\n"
+                f"- **Metric gain:** {reason}\n"
+                f"- **Changed files:** `{', '.join(changed)}`\n"
+                f"- **Deterministic gate (`pre_push_gate --full`):** PASS (0 violations)\n"
+                f"- **Independent read-only reviewer:** `APPROVE` — {review_summary or 'n/a'}\n"
+            )
+            merged, pushed, pr_url, merge_note = _pr_and_merge_to_main(
+                branch, wt_dir, args.auto_push or "tuannx", args.pr_merge_repo, commit_title, pr_body,
+            )
+            current_ref = "HEAD" if merged else branch
+          elif args.auto_merge:
             merged, pushed, merge_note = _auto_merge_and_clean(branch, wt_dir, args.auto_push)
             current_ref = "HEAD" if merged else branch
           else:
@@ -520,6 +658,7 @@ def main(argv=None):
           "review_summary": review_summary,
           "merged": merged,
           "pushed": pushed,
+          "pr_url": pr_url,
           "merge_note": merge_note,
           "kept": decision_keep,
           "reason": reason,

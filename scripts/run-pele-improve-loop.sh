@@ -32,6 +32,11 @@ if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
   fi
 fi
 
+if [[ -z "${GH_TOKEN:-}" ]] && [[ -f "${HOME}/.config/aikit-pele/github.env" ]]; then
+  # shellcheck disable=SC1090
+  set -a && source "${HOME}/.config/aikit-pele/github.env" && set +a
+fi
+
 cd "${REPO_ROOT}"
 LOCK_DIR="/tmp/pele-improve-loop.lock"
 if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
