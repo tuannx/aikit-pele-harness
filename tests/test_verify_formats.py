@@ -196,6 +196,106 @@ class OfficeFormatTests(unittest.IsolatedAsyncioTestCase):
           [],
       )
 
+  async def test_valid_json_with_no_bad_value_passes(self):
+    """A clean .json deliverable must produce no gap at all.
+
+    Kills the `f.endswith('.json') or r.get('json_bad_val')` mutant: with `or`
+    every .json file is flagged as holding an invalid value.
+    """
+    with tempfile.TemporaryDirectory() as d:
+      p = os.path.join(d, "ok.json")
+      with open(p, "w") as fh:
+        fh.write('{"results": [1, 2], "note": "fine"}')
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [p], "dirs": [], "members": []},
+          ),
+          [],
+      )
+
+  async def test_zip_with_all_named_members_present_passes(self):
+    """Every named member present -> no gap.
+
+    Kills the `missing or len(missing) < len(want) + 1` mutant: with `or`, an
+    empty `missing` list still trips the bound and reports a phantom gap.
+    """
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "submission.zip")
+      write_zip(path, ["results.json", "report.md"])
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [path], "dirs": [], "members": ["results.json", "report.md"]},
+          ),
+          [],
+      )
+
+  async def test_office_file_is_not_asked_for_zip_members(self):
+    """`members` applies to .zip bundles only; a valid .xlsx ignores them.
+
+    Kills the `f.endswith('.zip') or 'members' in r` mutant: Office files carry
+    `members` in the check payload, so with `or` a valid .xlsx reports missing
+    archive members it was never required to hold.
+    """
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "book.xlsx")
+      write_zip(path, ["[Content_Types].xml", "xl/workbook.xml"])
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [path], "dirs": [], "members": ["ghost.csv"]},
+          ),
+          [],
+      )
+
+  async def test_noisy_stdout_json_is_parsed_from_the_last_line_only(self):
+    """A banner before the JSON line must not demote the check to the ls fallback.
+
+    Kills the `splitlines()[-1]` -> `splitlines()[0]` mutant: index 0 is the
+    banner, JSON parsing fails, and the `test -s` fallback silently drops the
+    invalid-value gap the python check reports.
+    """
+
+    class NoisySession(LocalSession):
+      async def exec(self, command, timeout_sec=120):
+        res = await super().exec(command, timeout_sec=timeout_sec)
+        res["output"] = "warning: banner line\n" + res["output"]
+        return res
+
+    with tempfile.TemporaryDirectory() as d:
+      p = os.path.join(d, "todo.json")
+      with open(p, "w") as fh:
+        fh.write('{"x": "TODO"}')
+      gaps = await verify.check(
+          NoisySession("x", d, quiet=True),
+          {"files": [p], "dirs": [], "members": []},
+      )
+      self.assertTrue(any("placeholder string" in g for g in gaps), gaps)
+
+  async def test_no_python_find_without_exit_code_is_an_empty_dir_not_a_tool_error(self):
+    """Missing `exit_code` in a find result defaults to success (0).
+
+    Kills the `r.get('exit_code', 0) != 0` default-value mutant: with a default
+    of 1 an empty directory is misreported as 'could not be inspected'.
+    """
+
+    class NoExitCodeSession(NoPythonSession):
+      async def exec(self, command, timeout_sec=120):
+        if "find " in command:
+          return {"output": "", "truncated": False, "timed_out": False}
+        return await super().exec(command, timeout_sec=timeout_sec)
+
+    with tempfile.TemporaryDirectory() as d:
+      out = os.path.join(d, "output")
+      os.makedirs(out)
+      gaps = await verify.check(
+          NoExitCodeSession("x", d, quiet=True),
+          {"files": [], "dirs": [out + "/"], "members": []},
+      )
+      self.assertTrue(any("no non-empty" in g for g in gaps), gaps)
+      self.assertFalse(any("could not be inspected" in g for g in gaps), gaps)
+
   async def test_nopython_file_fallback_and_find_error_and_noisy_stdout(self):
     class NoisySession(LocalSession):
       async def exec(self, command, timeout_sec=120):
