@@ -33,4 +33,17 @@ if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
 fi
 
 cd "${REPO_ROOT}"
-exec "${PYTHON_BIN}" "${REPO_ROOT}/tools/pele_improve_loop.py" "$@"
+LOCK_DIR="/tmp/pele-improve-loop.lock"
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+  OLD_PID="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+  if [[ -n "${OLD_PID}" ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+    echo "[pele-loop] skipped: another instance (pid=${OLD_PID}) is still running"
+    exit 0
+  fi
+  rm -rf "${LOCK_DIR}"
+  mkdir "${LOCK_DIR}"
+fi
+echo "$$" > "${LOCK_DIR}/pid"
+trap 'rm -rf "${LOCK_DIR}"' EXIT
+
+"${PYTHON_BIN}" "${REPO_ROOT}/tools/pele_improve_loop.py" "$@"

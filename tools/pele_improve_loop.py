@@ -182,6 +182,7 @@ def measure_worktree(
       test_cmd=f"{py} -m unittest {test_files}",
       jobs=4,
       timeout_sec=20.0,
+      max_mutants=0 if target_rel == "verify.py" else 120,
       k_runs=1,
   )
   out = {
@@ -252,6 +253,7 @@ def main(argv=None):
         "round": 0,
         "role": "baseline",
         "gate_ok": baseline["gate_ok"],
+        "py_pit_target": baseline.get("py_pit_target", "verify.py"),
         "py_pit_bps": baseline["py_pit_bps"],
         "py_pit_survived": baseline["py_pit_survived"],
         "live_pele": live_base,
@@ -372,6 +374,7 @@ def main(argv=None):
           "kept": decision_keep,
           "reason": reason,
           "elapsed_s": round(time.monotonic() - started, 1),
+          "py_pit_target": baseline.get("py_pit_target", "verify.py"),
           "py_pit_bps": baseline["py_pit_bps"],
           "live_pele": cand_live,
           "spend_usd_est": round(spend_usd, 6),
