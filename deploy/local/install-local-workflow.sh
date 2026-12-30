@@ -11,6 +11,26 @@ PLIST_DST="${HOME}/Library/LaunchAgents/com.aikitllc.pele-auto-improve.plist"
 MODE="${1:-evolve-dry}"
 
 mkdir -p "${HOME}/Library/LaunchAgents"
+if [[ "${MODE}" == "loop" ]]; then
+  PROG_ARGS=$(cat <<ARGS
+    <string>/bin/bash</string>
+    <string>${REPO_ROOT}/scripts/run-pele-improve-loop.sh</string>
+    <string>--rounds</string>
+    <string>3</string>
+    <string>--max-spend-usd</string>
+    <string>0.25</string>
+ARGS
+)
+else
+  PROG_ARGS=$(cat <<ARGS
+    <string>/bin/bash</string>
+    <string>${REPO_ROOT}/scripts/run-auto-improve.sh</string>
+    <string>--mode</string>
+    <string>${MODE}</string>
+ARGS
+)
+fi
+
 cat > "${PLIST_DST}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -20,10 +40,7 @@ cat > "${PLIST_DST}" <<EOF
   <string>com.aikitllc.pele-auto-improve</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>${REPO_ROOT}/scripts/run-auto-improve.sh</string>
-    <string>--mode</string>
-    <string>${MODE}</string>
+${PROG_ARGS}
   </array>
   <key>StartCalendarInterval</key>
   <array>

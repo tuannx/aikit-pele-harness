@@ -157,6 +157,27 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(captured[0]["max_completion_tokens"], 8192)
     self.assertNotIn("reasoning_effort", captured[0])
 
+  def test_pele_improve_loop_keep_discard_and_prompt(self):
+    import pele_improve_loop  # noqa: E402
+    base = {"gate_ok": True, "py_pit_bps": 9000, "live_pele": {"mean_score": 1.0, "total_calls": 18}}
+    # Reject regression
+    ok_reg, _ = pele_improve_loop.score_candidate(base, {"gate_ok": True, "py_pit_bps": 8800})
+    self.assertFalse(ok_reg)
+    # Reject taint
+    ok_t, _ = pele_improve_loop.score_candidate(base, {"gate_ok": True, "py_pit_bps": 9500, "taints": ["taint"]})
+    self.assertFalse(ok_t)
+    # Accept py_pit improvement
+    ok_pit, why = pele_improve_loop.score_candidate(base, {"gate_ok": True, "py_pit_bps": 9375, "py_pit_flaky": 0})
+    self.assertTrue(ok_pit, why)
+    # Accept fewer live PELE calls at score 1.0
+    ok_eff, why2 = pele_improve_loop.score_candidate(
+        base, {"gate_ok": True, "py_pit_bps": 9000, "live_pele": {"mean_score": 1.0, "total_calls": 12}},
+    )
+    self.assertTrue(ok_eff, why2)
+    prompt = pele_improve_loop.build_hypothesis_prompt("conservative-repair", 1, base, ["round 0: no change"])
+    self.assertIn("conservative-repair", prompt)
+    self.assertIn("9000 bps", prompt)
+
 
 if __name__ == "__main__":
   unittest.main()
