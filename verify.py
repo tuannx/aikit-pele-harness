@@ -237,7 +237,10 @@ async def check(session, spec: dict) -> list[str]:
     if f.endswith(".zip") and "members" in r:
       want = [m for m in spec["members"] if not m.endswith(".zip")]
       missing = [m for m in want if m not in r["members"]]
-      if missing and len(missing) < len(want) + 1:
+      # `missing` is a filtered subset of `want`, so len(missing) <= len(want)
+      # always holds. A "< len(want) + 1" bound here is a tautology (dead code,
+      # and an equivalent-mutant site under PIT); `if missing` is the real test.
+      if missing:
         gaps.append(f"`{f}` lacks files the task names: {', '.join(missing[:12])}")
       if r.get("empty_members"):
         gaps.append(f"`{f}` holds empty files: {', '.join(r['empty_members'][:8])}")

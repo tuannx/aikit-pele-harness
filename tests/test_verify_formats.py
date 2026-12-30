@@ -214,6 +214,37 @@ class OfficeFormatTests(unittest.IsolatedAsyncioTestCase):
           [],
       )
 
+  async def test_zip_reports_every_missing_member_and_ignores_nested_zip_names(self):
+    """A partial miss reports each absent member; `.zip` names are never required.
+
+    Pins the exact `missing` guard after the tautological
+    `len(missing) < len(want) + 1` bound was removed: one, several, and
+    all-but-one missing members must each produce a gap, while a spec member
+    that is itself a `.zip` is filtered out of `want` and never reported.
+    """
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "submission.zip")
+      write_zip(path, ["results.json"])
+      spec = {
+          "files": [path], "dirs": [],
+          "members": ["results.json", "report.md", "metrics.csv", "inner.zip"],
+      }
+      gaps = await verify.check(LocalSession("x", d, quiet=True), spec)
+      joined = " | ".join(gaps)
+      self.assertTrue(any("report.md" in g for g in gaps), gaps)
+      self.assertTrue(any("metrics.csv" in g for g in gaps), gaps)
+      self.assertNotIn("inner.zip", joined, gaps)
+      self.assertNotIn("results.json", joined, gaps)
+
+      # want empty (only nested .zip names requested) -> no member gap at all.
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [path], "dirs": [], "members": ["inner.zip"]},
+          ),
+          [],
+      )
+
   async def test_zip_with_all_named_members_present_passes(self):
     """Every named member present -> no gap.
 
