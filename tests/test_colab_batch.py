@@ -199,6 +199,151 @@ class ColabBatchTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_summarize_mean_wall_s_counts_a_missing_wall_s_as_zero(self):
+        # guards `sum(row.get("wall_s") or 0 ...)`: a row without wall_s adds
+        # 0.0 seconds to the arm mean, not 1.0 (mean 1.0, not 1.5)
+        rows = [{"arm": "b0", "score": 1.0, "wall_s": 2.0},
+                {"arm": "b0", "score": 0.0}]
+        b0 = colab_batch.summarize(rows)["per_arm"]["b0"]
+        self.assertEqual(b0["n"], 2)
+        self.assertEqual(b0["mean_wall_s"], 1.0)
+
+    def test_run_one_trial_keeps_its_own_error_and_copies_a_result_error(self):
+        # guards `error = error or str(result["error"])[:500]`: a result-level
+        # error is copied when nothing else failed, and an existing error
+        # (timeout / unreadable JSON) is never overwritten by it
+        args = argparse.Namespace(
+            task="tasks/beam-mini", model="gemini-helium", max_calls=3,
+            timeout_min=1.0, min_interval=0.0, base_url=None)
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d)
+            out_dir.joinpath("b0-r1.json").write_text(json.dumps({
+                "error": "boom",
+                "tokens": {"input": 1, "cached": 0, "output": 1, "calls": 1},
+                "grade": {"score": 0.0}}))
+            with mock.patch.object(
+                    colab_batch, "_stream_trial", return_value=(0, False)), \
+                    mock.patch.object(colab_batch.time, "monotonic",
+                                      side_effect=[10.0, 11.0]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                row = colab_batch._run_one_trial(
+                    args, {"arm": "b0", "repeat": 1}, 1, 1, out_dir, {})
+            self.assertEqual(row["error"], "boom")
+            with mock.patch.object(
+                    colab_batch, "_stream_trial", return_value=(-9, True)), \
+                    mock.patch.object(colab_batch.time, "monotonic",
+                                      side_effect=[10.0, 11.0]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                timed_out = colab_batch._run_one_trial(
+                    args, {"arm": "b0", "repeat": 1}, 1, 1, out_dir, {})
+        self.assertEqual(timed_out["error"], "trial timeout after 1.0s")
+
+    def test_stream_trial_merges_output_flushes_lines_and_arms_a_daemon_timer(self):
+        # guards Popen(bufsize=1, stderr=STDOUT, text=True), the per-line
+        # `print(..., end="", flush=True)` echo, and `timer.daemon = True`
+        # plus timer.start()/timer.cancel() around the stream
+        proc = mock.Mock()
+        proc.stdout = iter(["line one\n", "line two\n"])
+        proc.wait.return_value = 0
+        timers = []
+
+        class FakeTimer:
+
+            def __init__(self, interval, fn):
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False  # threading.Timer default: non-daemon
+                self.started = False
+                self.cancelled = False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                self.cancelled = True
+
+        printed = []
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "b0-r1.log"
+            with mock.patch.object(colab_batch.subprocess, "Popen",
+                                   return_value=proc) as popen, \
+                    mock.patch.object(colab_batch.threading, "Timer", FakeTimer), \
+                    mock.patch("builtins.print",
+                               side_effect=lambda *a, **k: printed.append((a, k))):
+                rc, killed = colab_batch._stream_trial(
+                    ["python", "-c", "pass"], d, {"X": "1"}, log_path, 7.5,
+                    prefix="[b0 r1] ")
+            log_text = log_path.read_text()
+        self.assertEqual((rc, killed), (0, False))
+        kwargs = popen.call_args.kwargs
+        self.assertEqual(kwargs["bufsize"], 1)
+        self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+        self.assertIs(kwargs["text"], True)
+        self.assertEqual(log_text, "line one\nline two\n")
+        self.assertEqual([p[0] for p in printed],
+                         [("[b0 r1] line one\n",), ("[b0 r1] line two\n",)])
+        self.assertTrue(all(p[1]["end"] == "" and p[1]["flush"] is True
+                            for p in printed))
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(timers[0].interval, 7.5)
+        self.assertIs(timers[0].daemon, True)
+        self.assertTrue(timers[0].started)
+        self.assertTrue(timers[0].cancelled)
+
+    def test_stream_trial_timeout_kills_the_child_and_reports_killed(self):
+        # guards `killed = True` in on_timeout(): a fired timer reports the
+        # trial as killed and terminates the subprocess
+        proc = mock.Mock()
+        proc.stdout = iter([])
+        proc.wait.return_value = -9
+
+        class FiringTimer:
+
+            def __init__(self, interval, fn):
+                self.interval = interval
+                self.fn = fn
+                self.daemon = False
+
+            def start(self):  # fires at once, like a real timeout
+                self.fn()
+
+            def cancel(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "b0-r1.log"
+            with mock.patch.object(colab_batch.subprocess, "Popen",
+                                   return_value=proc), \
+                    mock.patch.object(colab_batch.threading, "Timer",
+                                      FiringTimer), \
+                    mock.patch("builtins.print"):
+                rc, killed = colab_batch._stream_trial(
+                    ["python", "-c", "pass"], d, {}, log_path, 0.01,
+                    prefix="[b0 r1] ")
+        self.assertEqual(rc, -9)
+        self.assertIs(killed, True)
+        proc.kill.assert_called_once_with()
+
+    def test_print_summary_flushes_and_prints_delta_only_when_present(self):
+        # guards `print(..., flush=True)` on both lines and the
+        # `if "delta_v1_minus_b0" in summary` guard
+        arm = {"n": 2, "n_scored": 2, "mean_score": 0.5, "errors": 1,
+               "total_tokens": {"input": 0, "cached": 0, "output": 0, "calls": 3},
+               "mean_wall_s": 4.5, "cost_proxy_usd": 0.25}
+        printed = []
+        with mock.patch("builtins.print",
+                        side_effect=lambda *a, **k: printed.append((a, k))):
+            colab_batch._print_summary({"per_arm": {"b0": arm},
+                                        "delta_v1_minus_b0": 0.125})
+            colab_batch._print_summary({"per_arm": {"b0": arm}})
+        arm_line = ("[batch] b0: n=2 scored=2 mean_score=0.5 errors=1 "
+                    "total_calls=3 mean_wall_s=4.5 cost_proxy_usd=0.25")
+        delta_line = "[batch] delta v1 - b0 = +0.125000"
+        self.assertEqual([p[0] for p in printed],
+                         [(arm_line,), (delta_line,), (arm_line,)])
+        self.assertTrue(all(p[1]["flush"] is True for p in printed))
+
     def test_remote_dry_run_needs_no_key_and_prints_the_plan(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
             buf = io.StringIO()
