@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 AI Kit LLC
 """Offline unit tests for pre_push_gate, hooks_guard, and auto_improve workflow."""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -270,6 +272,91 @@ class WorkflowAndGateTests(unittest.TestCase):
             ok_unparsed, msg_unparsed = pre_push_gate.check_alien_harness_codegraph()
         self.assertFalse(ok_unparsed, msg_unparsed)
         self.assertIn("failed to produce summary", msg_unparsed)
+
+  def test_main_wiring_full_mode_venv_paths_and_touched_py_hygiene(self):
+    """Kills surviving mutants inside main(): the touched-`.py` AST hygiene loop
+    (line 195 boolop And->Or, compare NotEq->Eq, binop Div->Mult; line 196 Div->Mult)
+    and the .venv interpreter / ruff path joins (line 199/200 binop Div->Mult)."""
+    seen = []
+
+    class _FakeRun:
+      @staticmethod
+      def run(cmd, **kw):
+        seen.append((list(cmd), kw))
+        # capture_output/text are required for every --full subprocess (kills
+        # bool_const True->False on either kwarg, ruff probe included).
+        ok = bool(kw.get("capture_output")) and bool(kw.get("text"))
+        return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", "")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_root = Path(tmp)
+      venv_bin = tmp_root / ".venv" / "bin"
+      venv_bin.mkdir(parents=True)
+      fake_py = venv_bin / "python"
+      fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+      fake_ruff = venv_bin / "ruff"
+      fake_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+      bare_except = "try:\n  pass\nexcept:\n  pass\n"
+      (tmp_root / "clean.py").write_text("x = 1\n", encoding="utf-8")
+      (tmp_root / "dirty.py").write_text(bare_except, encoding="utf-8")
+      # Same bare-except body, but a non-.py path: must never be AST-scanned.
+      (tmp_root / "notes.txt").write_text(bare_except, encoding="utf-8")
+      # taskbridge.py is exempt from the hygiene loop even with a bare except.
+      (tmp_root / "taskbridge.py").write_text(bare_except, encoding="utf-8")
+
+      paths = ["clean.py"]
+
+      with mock.patch.object(pre_push_gate, "ROOT", tmp_root), \
+          mock.patch.object(pre_push_gate, "_changed_files", lambda mode, base: list(paths)), \
+          mock.patch.object(pre_push_gate, "check_dir_density", lambda: []), \
+          mock.patch.object(pre_push_gate, "check_taskbridge_unchanged", lambda base: []), \
+          mock.patch.object(
+              pre_push_gate, "check_alien_harness_codegraph",
+              lambda: (True, "codegraph OK (stub)"),
+          ), \
+          mock.patch.object(pre_push_gate.subprocess, "run", _FakeRun.run):
+
+        def run_main(selected):
+          paths[:] = selected
+          seen.clear()
+          out, err = io.StringIO(), io.StringIO()
+          with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = pre_push_gate.main(["--full", "--base", "main"])
+          return rc, out.getvalue(), err.getvalue()
+
+        # Clean touched .py file passes and drives every --full subprocess through
+        # the .venv interpreter/ruff paths (kills Div->Mult on lines 195/196/199/200).
+        rc, out, err = run_main(["clean.py"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ruff check: PASS", out)
+        self.assertIn("notebook check: PASS", out)
+        self.assertIn("unittest: PASS", out)
+        cmds = [c for c, _ in seen]
+        self.assertIn([str(fake_ruff), "check", "."], cmds, cmds)
+        nb = [c for c in cmds if c and c[-1] == "tools/check_notebook.py"]
+        self.assertEqual(len(nb), 1, cmds)
+        self.assertEqual(nb[0][0], str(fake_py))
+        ut = [c for c in cmds if "unittest" in c]
+        self.assertEqual(len(ut), 1, cmds)
+        self.assertEqual(ut[0][0], str(fake_py))
+        self.assertIn("discover", ut[0])
+
+        # A non-.py path is never AST-scanned even when the file exists and has a
+        # bare except (kills boolop And->Or on the line-195 guard).
+        rc, out, err = run_main(["notes.txt"])
+        self.assertEqual(rc, 0, err)
+
+        # A touched .py file with a bare except is reported (kills compare NotEq->Eq,
+        # whose mutant would skip scanning every non-taskbridge .py file).
+        rc, out, err = run_main(["dirty.py"])
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("dirty.py", err)
+        self.assertIn("bare 'except:'", err)
+
+        # taskbridge.py stays exempt from the hygiene loop (kills the opposite
+        # direction of compare NotEq->Eq on the same guard).
+        rc, out, err = run_main(["taskbridge.py"])
+        self.assertEqual(rc, 0, err)
 
   def test_hooks_guard_blocks_taskbridge_and_secrets_and_allows_normal(self):
     script = os.path.join(ROOT, "tools", "hooks_guard.py")
