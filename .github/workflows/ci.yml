@@ -13,7 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # every run on main gets its own group: each push is compared only with the one before it, so none may be cancelled
+  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -103,7 +104,9 @@ jobs:
       - name: Resolve base/head and materialize trees
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"; head="${{ github.event.pull_request.head.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+            # where the branch left main, so that later commits on main do not count as changes of this pull request
+            base=$(git merge-base "${{ github.event.pull_request.base.sha }}" "$head")
           else
             base="${{ github.event.before }}"; head="${{ github.sha }}"
             if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
