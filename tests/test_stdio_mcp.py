@@ -170,6 +170,114 @@ def d_logs(session):
     return [text for kind, text in session.events if kind == "log"]
 
 
+class _LoopbackProcess:
+    """In-memory stand-in for a stdio child: records requests and answers ids."""
+
+    def __init__(self):
+        self.received = []
+        self.returncode = None
+        self._out = []
+        self.stdin = self
+        self.stdout = self
+
+    def write(self, data):
+        for line in data.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            message = json.loads(line)
+            self.received.append(message)
+            if "id" in message:
+                reply = {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+                self._out.append((json.dumps(reply) + "\n").encode("utf-8"))
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        return None
+
+    def terminate(self):
+        self.returncode = 0
+
+    def kill(self):
+        self.returncode = -9
+
+    async def wait(self):
+        return self.returncode
+
+    async def readline(self):
+        return self._out.pop(0) if self._out else b""
+
+
+class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
+    """The stdio client must frame JSON-RPC and render content like the gateway."""
+
+    def stdio_server(self, spec=None, session=None):
+        session = SimpleNamespace(workdir="/task/dir") if session is None else session
+        return serve.StdioMCPServer(
+            session, {"name": "loop", "command": "loop", **(spec or {})})
+
+    def server_returning(self, result):
+        server = self.stdio_server()
+
+        async def call_tool(name, arguments):
+            return result
+
+        server.call_tool = call_tool
+        return server
+
+    def test_cwd_is_the_spec_cwd_else_the_session_workdir(self):
+        self.assertEqual(self.stdio_server().cwd, "/task/dir")
+        self.assertEqual(self.stdio_server({"cwd": "/elsewhere"}).cwd, "/elsewhere")
+        self.assertIsNone(self.stdio_server(session=SimpleNamespace()).cwd)
+
+    async def test_request_ids_count_up_from_one_and_notifications_have_none(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        proc = _LoopbackProcess()
+        server.proc = proc
+        self.assertEqual(await server.rpc("initialize", {"protocolVersion": "1"}), {})
+        self.assertIsNone(await server.rpc("notifications/initialized", notify=True))
+        self.assertEqual(await server.rpc("tools/list"), {})
+        self.assertEqual([m.get("id") for m in proc.received], [1, None, 2])
+        self.assertNotIn("id", proc.received[1])
+        self.assertEqual(proc.received[2]["method"], "tools/list")
+
+    async def test_resource_block_is_rendered_as_its_inner_resource_json(self):
+        resource = {"uri": "file:///tmp/a.txt", "text": "beam data"}
+        server = self.server_returning({
+            "content": [{"type": "resource", "resource": resource}],
+        })
+        out = await server.call("lookup", {})
+        self.assertEqual(out, json.dumps(resource))
+        self.assertNotIn('"type": "resource"', out)
+
+    async def test_resource_link_block_is_rendered_as_the_whole_link_item(self):
+        link = {"type": "resource_link", "uri": "file:///tmp/b.txt", "name": "b.txt"}
+        server = self.server_returning({"content": [link]})
+        self.assertEqual(await server.call("lookup", {}), json.dumps(link))
+
+    async def test_unprintable_content_kind_is_described_without_none(self):
+        server = self.server_returning({
+            "content": [{"type": "image", "data": "aa"}, {}],
+        })
+        out = await server.call("lookup", {})
+        self.assertEqual(out, "[image content not shown]\n[unknown content not shown]")
+
+    async def test_structured_content_only_fills_in_when_content_is_empty(self):
+        with_text = self.server_returning({
+            "content": [{"type": "text", "text": "hi"}],
+            "structuredContent": {"n": 1},
+        })
+        self.assertEqual(await with_text.call("lookup", {}), "hi")
+        without_text = self.server_returning({
+            "content": [],
+            "structuredContent": {"n": 1},
+        })
+        self.assertEqual(await without_text.call("lookup", {}), '{"n": 1}')
+        no_content = self.server_returning({"content": []})
+        self.assertEqual(await no_content.call("lookup", {}), "(no content)")
+
+
 class RunLocalMCPSpecTests(unittest.TestCase):
 
     def test_parse_name_command_args(self):
