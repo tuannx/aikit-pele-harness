@@ -264,6 +264,98 @@ class VerificationBudgetTests(unittest.IsolatedAsyncioTestCase):
     finally:
       serve._sent[:] = old_sent
 
+  class _Slept(Exception):
+    """Stops pace() after its first wait so a test can assert on it."""
+
+  async def run_pace(self, now, sent, est_tokens, min_interval, tpm_limit):
+    """Runs pace() on a frozen clock, returning (waited, sleeps, _sent)."""
+    sleeps = []
+
+    async def fake_sleep(seconds):
+      sleeps.append(seconds)
+      raise self._Slept()
+
+    saved_interval, saved_tpm = serve.MIN_INTERVAL, serve.TPM_LIMIT
+    saved_sent = list(serve._sent)
+    saved_asyncio, saved_time = serve.asyncio, serve.time
+    serve.asyncio = SimpleNamespace(sleep=fake_sleep)
+    serve.time = SimpleNamespace(time=lambda: now)
+    serve.MIN_INTERVAL = min_interval
+    serve.TPM_LIMIT = tpm_limit
+    serve._sent[:] = [tuple(entry) for entry in sent]
+    waited = False
+    try:
+      try:
+        await serve.pace(est_tokens)
+      except self._Slept:
+        waited = True
+    finally:
+      serve.asyncio, serve.time = saved_asyncio, saved_time
+      serve.MIN_INTERVAL, serve.TPM_LIMIT = saved_interval, saved_tpm
+      remaining = list(serve._sent)
+      serve._sent[:] = saved_sent
+    return waited, sleeps, remaining
+
+  async def test_pace_evicts_only_entries_older_than_the_window(self):
+    # now-120 and now-100 leave the 60s window; now-2 stays and blocks the
+    # call because it is newer than MIN_INTERVAL.
+    now = 1_000_000.0
+    waited, sleeps, remaining = await self.run_pace(
+        now=now,
+        sent=[(now - 120, 10), (now - 100, 10), (now - 2, 10)],
+        est_tokens=1000,
+        min_interval=4.5,
+        tpm_limit=10 ** 6,
+    )
+    self.assertTrue(waited)
+    self.assertEqual(sleeps, [1.0])
+    self.assertEqual(remaining, [(now - 2, 10)])
+
+  async def test_pace_keeps_an_entry_exactly_sixty_seconds_old(self):
+    # The window eviction is strictly `> 60`: an entry aged exactly 60s still
+    # counts toward the token budget, so a prompt over TPM_LIMIT must wait
+    # instead of being waved through as if the window were empty.
+    now = 1_000_000.0
+    waited, sleeps, remaining = await self.run_pace(
+        now=now,
+        sent=[(now - 60, 5)],
+        est_tokens=1000,
+        min_interval=4.5,
+        tpm_limit=100,
+    )
+    self.assertTrue(waited)
+    self.assertEqual(sleeps, [1.0])
+    self.assertEqual(remaining, [(now - 60, 5)])
+
+  async def test_pace_measures_the_interval_from_the_newest_entry(self):
+    # The newest entry (now-1) is inside MIN_INTERVAL even though the oldest
+    # one (now-30) is not; only the newest timestamp may decide the wait.
+    now = 1_000_000.0
+    waited, sleeps, remaining = await self.run_pace(
+        now=now,
+        sent=[(now - 30, 1), (now - 1, 1)],
+        est_tokens=100,
+        min_interval=4.5,
+        tpm_limit=10 ** 9,
+    )
+    self.assertTrue(waited)
+    self.assertEqual(sleeps, [1.0])
+    self.assertEqual(remaining, [(now - 30, 1), (now - 1, 1)])
+
+  async def test_pace_treats_an_empty_window_as_an_old_enough_request(self):
+    # With no logged call the last-request time is 0, not 1: at clock 2.0 the
+    # 1.5s interval is already satisfied, so no wait may happen.
+    waited, sleeps, remaining = await self.run_pace(
+        now=2.0,
+        sent=[],
+        est_tokens=1,
+        min_interval=1.5,
+        tpm_limit=10 ** 9,
+    )
+    self.assertFalse(waited)
+    self.assertEqual(sleeps, [])
+    self.assertEqual(remaining, [])
+
   async def test_recover_does_not_sleep_past_the_deadline(self):
     class DummySession:
       def __init__(self):
