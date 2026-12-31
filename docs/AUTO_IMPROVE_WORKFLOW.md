@@ -16,7 +16,7 @@ This document describes the local macOS autonomous self-improvement architecture
   `independent-exploration`, `adversarial-audit`) ranked by `I*C/E` and gated by mutation adequacy.
 - **`AIKitLLC/oss-maintainer-agent` + `tony-aikit/herdr-jev`**: `$0` dry-run default, instant kill
   switch (`~/.pele-improve-kill` or `PELE_IMPROVE_KILL=1`), verifier-taint blocking, rate caps,
-  zero auto-merge to `main`, zero repo secrets, and zero Kaggle submission without owner GO.
+  merge to the fork's `main` only through a PR with green CI, zero repo secrets, and zero Kaggle submission without owner GO.
 
 ## Installed Specialized Skills
 

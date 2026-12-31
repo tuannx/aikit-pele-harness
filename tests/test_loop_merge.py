@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 AI Kit LLC
+"""The improvement loop reaches main only through a PR with green CI. Uses local git repos, no network."""
+import contextlib
+import http.client
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools"))
+import pele_improve_loop as loop  # noqa: E402
+
+REAL_API = loop._github_api_json
+GREEN = {name: "success" for name in loop.REQUIRED_CHECKS}
+ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GH_TOKEN": "test",
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+}
+
+
+def git(cwd, *args):
+  return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+class LoopMergeTests(unittest.TestCase):
+
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    base = Path(tmp.name)
+    self.remote, self.root, self.wt = base / "remote.git", base / "root", base / "wt"
+    self.calls = []
+    self.polls = [GREEN]
+    self.merge_answers = [200]
+    self.lost = set()  # calls that reach GitHub but whose answer does not come back
+    self.merged = False
+    self.during_ci = lambda: None
+    # The pre-push hook runs these tests with GIT_DIR set, which would send every git command here to the real repo.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    for patch in (
+        mock.patch.dict(os.environ, {**clean, **ENV}, clear=True), mock.patch.object(loop, "ROOT", self.root),
+        mock.patch.object(loop, "_github_api_json", self._api), mock.patch.object(loop, "CI_POLL_S", 0),
+        mock.patch.object(loop.auto_improve, "kill_switch_active", lambda: (False, "")),
+    ):
+      patch.start()
+      self.addCleanup(patch.stop)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(self.root)], check=True)
+    self.assertEqual(Path(git(self.root, "rev-parse", "--absolute-git-dir")), (self.root / ".git").resolve())
+    (self.root / "a.txt").write_text("1\n")
+    (self.root / ".gitignore").write_text(".alien-worktrees/\nruns/\n")
+    git(self.root, "add", "-A")
+    git(self.root, "commit", "-qm", "start")
+    git(self.root, "remote", "add", "fork", str(self.remote))
+    git(self.root, "push", "-q", "fork", "main")
+    git(self.root, "worktree", "add", "-q", "-b", "improve/x", str(self.wt))
+    (self.wt / "b.txt").write_text("2\n")
+    git(self.wt, "add", "-A")
+    git(self.wt, "commit", "-qm", "change")
+    self.start, self.sha = git(self.root, "rev-parse", "main"), git(self.wt, "rev-parse", "HEAD")
+
+  def _api(self, method, path, token, payload=None):
+    path, _, query = path.partition("?")
+    self.calls.append((method, path, payload))
+    status, data = self._answer(method, path, query, payload)
+    return (0, {"message": "TimeoutError"}) if (method, path.rsplit("/", 1)[-1]) in self.lost else (status, data)
+
+  def _answer(self, method, path, query, payload):
+    pr = {"number": 7, "html_url": "https://github.com/o/r/pull/7", "merged": self.merged}
+    if path.endswith("/pulls"):
+      return (201, pr) if method == "POST" else (200, [pr] if query == "state=open&head=o:improve/x" else [])
+    if path.endswith("/check-runs"):
+      self.during_ci()
+      checks = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+      if isinstance(checks, int):
+        return checks, {"message": "no"}
+      return 200, {"check_runs": [{"name": n, "conclusion": c} for n, c in checks.items()]}
+    if path.endswith("/merge"):
+      status = self.merge_answers.pop(0) if len(self.merge_answers) > 1 else self.merge_answers[0]
+      if status == 200:
+        self.merged = True
+        squash = git(self.remote, "commit-tree", payload["sha"] + "^{tree}", "-p", "main", "-m", payload["commit_title"])
+        git(self.remote, "update-ref", "refs/heads/main", squash)
+      return status, {"message": "rule"}
+    return 200, pr
+
+  def _run(self):
+    return loop._pr_and_merge_to_main("improve/x", self.wt, "fork", "o/r", "title", "body")
+
+  def _assert_not_merged(self, result, text):
+    self.assertEqual(result[0], False)
+    self.assertIn(text, result[3])
+    self.assertEqual(git(self.remote, "rev-parse", "main"), self.start)
+    self.assertEqual(git(self.root, "rev-parse", "main"), self.start)
+    self.assertEqual(git(self.root, "rev-parse", "improve/x"), self.sha)
+    self.assertFalse(self.wt.exists())
+
+  def _assert_local_main_updated(self):
+    self.assertEqual(git(self.root, "rev-parse", "main"), git(self.remote, "rev-parse", "main"))
+    self.assertEqual(git(self.root, "show", "main:b.txt"), "2")
+
+  def _assert_closed(self):
+    self.assertIn(("PATCH", "/repos/o/r/pulls/7", {"state": "closed"}), self.calls)
+
+  def test_waits_for_every_check_then_merges_what_was_checked(self):
+    pending = {**GREEN, "Lint (ruff)": None}
+    self.polls = [{}, 0, 502, {"Lint (ruff)": "success"}, pending, GREEN]
+    merged, pushed, url, _note = self._run()
+    self.assertEqual((merged, pushed, url), (True, True, "https://github.com/o/r/pull/7"))
+    self.assertEqual(sum("/check-runs" in c[1] for c in self.calls), 6)
+    self.assertEqual({c[1].split("/")[-2] for c in self.calls if "/check-runs" in c[1]}, {self.sha})
+    self.assertEqual([c[2]["sha"] for c in self.calls if c[1].endswith("/merge")], [self.sha])
+    self._assert_local_main_updated()
+    self.assertFalse(self.wt.exists())
+
+  def test_red_ci_never_reaches_main(self):
+    for result in ("failure", "cancelled", "timed_out", "skipped"):
+      with self.subTest(result=result):
+        self.calls.clear()
+        self.polls = [{**GREEN, "Unit tests (py3.13)": result}]
+        self._assert_not_merged(self._run(), f"CI failed: Unit tests (py3.13): {result}")
+        self.assertFalse([c for c in self.calls if c[1].endswith("/merge")])
+        self._assert_closed()
+
+  def test_a_check_that_never_starts_times_out(self):
+    self.polls = [{k: v for k, v in GREEN.items() if k != "Lint (ruff)"}]
+    with mock.patch.object(loop, "CI_TIMEOUT_S", 0):
+      self._assert_not_merged(self._run(), "waiting for: Lint (ruff)")
+    self._assert_closed()
+
+  def test_refused_merge_does_not_fall_back_to_a_direct_push(self):
+    self.merge_answers = [405]
+    self._assert_not_merged(self._run(), "merge refused (HTTP 405): rule")
+    self._assert_closed()
+
+  def test_without_a_login_nothing_is_pushed_to_main(self):
+    with mock.patch.object(loop, "_github_token", lambda: ""):
+      self._assert_not_merged(self._run(), "no GitHub login")
+    self.assertEqual(self.calls, [])
+
+  def test_kill_switch_stops_the_wait(self):
+    with mock.patch.object(loop.auto_improve, "kill_switch_active", lambda: (True, "file")):
+      self._assert_not_merged(self._run(), "kill switch (file)")
+
+  def test_edits_made_while_ci_runs_are_kept(self):
+    self.during_ci = lambda: (self.root / "a.txt").write_text("edited\n")
+    self.assertTrue(self._run()[0])
+    self.assertEqual((self.root / "a.txt").read_text(), "edited\n")
+    self._assert_local_main_updated()
+
+  def test_a_commit_made_while_ci_runs_is_kept(self):
+    def commit():
+      (self.root / "c.txt").write_text("3\n")
+      git(self.root, "add", "c.txt")
+      git(self.root, "commit", "-qm", "mine")
+    self.during_ci = commit
+    merged, _pushed, _url, note = self._run()
+    self.assertTrue(merged)
+    self.assertIn("local main not updated", note)
+    self.assertEqual(git(self.root, "log", "-1", "--format=%s"), "mine")
+    self.assertEqual(git(self.root, "rev-parse", "fork/main"), git(self.remote, "rev-parse", "main"))
+
+  def test_short_merge_refusal_is_retried(self):
+    self.merge_answers = [405, 502, 200]
+    self.assertTrue(self._run()[0])
+
+  def test_changed_branch_is_not_retried(self):
+    self.merge_answers = [409, 200]
+    self._assert_not_merged(self._run(), "merge refused (HTTP 409)")
+
+  def test_lost_answers_do_not_change_the_outcome(self):
+    self.lost = {("POST", "pulls"), ("PUT", "merge"), ("DELETE", "x")}
+    self.assertTrue(self._run()[0])
+    self.assertEqual(sum(c[1].endswith("/merge") for c in self.calls), 1)
+    self.assertFalse(self.wt.exists())
+
+  def test_pr_is_closed_even_if_the_comment_fails(self):
+    self.polls, self.lost = [{"Lint (ruff)": "failure"}], {("POST", "comments")}
+    self._assert_not_merged(self._run(), "PR closed: CI failed")
+    self.lost = {("PATCH", "7")}
+    self.assertIn("PR STILL OPEN", self._run()[3])
+
+  def test_unreadable_ci_results_stop_the_wait(self):
+    self.polls = [401]
+    self._assert_not_merged(self._run(), "cannot read CI results (HTTP 401)")
+
+  def test_a_signal_during_the_wait_closes_the_pr(self):
+    self.during_ci = mock.Mock(side_effect=SystemExit(143))
+    with self.assertRaises(SystemExit):
+      self._run()
+    self._assert_closed()
+    self.assertFalse(self.wt.exists())
+
+  def test_network_errors_and_git_timeouts_become_results(self):
+    for error in (TimeoutError("t"), urllib.error.URLError("offline"), http.client.IncompleteRead(b"")):
+      with mock.patch.object(loop.urllib.request, "urlopen", side_effect=error):
+        self.assertEqual(REAL_API("GET", "/x", "t")[0], 0)
+    with mock.patch.object(loop.proc_tree, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+      self.assertEqual(loop._git("fetch").returncode, 124)
+
+  def _main(self, rounds=1):
+    """Runs the real main() with a stub agent that adds a line to a.txt. Returns (exit code, output, start texts)."""
+    starts, real_run = [], loop.proc_tree.run
+
+    def agent(cmd, **kwargs):
+      if cmd[0] == "git":
+        return real_run(cmd, **kwargs)
+      file = Path(cmd[1]) / "a.txt"
+      starts.append(file.read_text())
+      file.write_text(file.read_text() + "improved\n")
+      return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def measure(repo, *_args, **_kwargs):
+      bps = 5000 + 100 * (Path(repo) / "a.txt").read_text().count("improved")
+      return {"gate_ok": True, "py_pit_target": "verify.py", "py_pit_bps": bps, "py_pit_killed": 1, "py_pit_survived": 1,
+              "py_pit_flaky": 0, "py_pit_survivors": [], "alien_pit_bps": 10000}
+    out = io.StringIO()
+    ai = loop.auto_improve
+    with mock.patch.object(loop.proc_tree, "run", agent), mock.patch.object(loop, "measure_worktree", measure), \
+        mock.patch.object(ai, "_macos_tls_bridge_if_needed", lambda *a: contextlib.nullcontext("")), \
+        mock.patch.object(ai, "build_alien_harness_live_cmd", lambda _bin, wt, *a: ["agent", str(wt)]), \
+        mock.patch.object(ai, "resolve_llm_env_key", lambda p: "K"), \
+        contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+      code = loop.main(["--rounds", str(rounds), "--no-review", "--pr-merge-repo", "o/r", "--auto-push", "fork",
+                        "--ledger", str(self.root / "runs" / "l.jsonl")])
+    return code, out.getvalue(), starts
+
+  def test_main_builds_on_merged_rounds(self):
+    code, out, starts = self._main(rounds=2)
+    self.assertEqual((code, starts), (0, ["1\n", "1\nimproved\n"]), out)
+    self.assertEqual(git(self.remote, "show", "main:a.txt"), "1\nimproved\nimproved")
+    self.assertIn("kept_branches=[]", out)
+
+  def test_main_does_not_build_on_a_round_that_was_not_merged(self):
+    self.polls = [{"Lint (ruff)": "failure"}]
+    _code, out, starts = self._main(rounds=2)
+    self.assertEqual(starts, ["1\n", "1\n"], out)
+    self.assertEqual(git(self.remote, "rev-parse", "main"), self.start)
+    self.assertEqual(len(git(self.root, "worktree", "list").splitlines()), 2)  # root and the one from setUp
+
+  def test_main_never_publishes_local_work(self):
+    def commit():
+      git(self.root, "commit", "-qam", "wip")
+    cases = {
+        "not on fork": commit, "another branch": lambda: git(self.root, "checkout", "-qb", "feature"),
+        "uncommitted": lambda: None,
+    }
+    for text, prepare in cases.items():
+      with self.subTest(text=text):
+        git(self.root, "checkout", "-qf", "main")
+        git(self.root, "reset", "-q", "--hard", self.start)
+        (self.root / "a.txt").write_text("private\n")
+        prepare()
+        code, out, starts = self._main()
+        self.assertEqual((code, starts, self.calls), (1, [], []))
+        self.assertIn(text, out)
+
+  def test_main_catches_up_with_the_remote_first(self):
+    git(self.wt, "push", "-q", "fork", "HEAD:main")
+    code, out, _starts = self._main()
+    self.assertEqual(code, 0, out)
+    self.assertEqual(git(self.remote, "show", "main:b.txt"), "2")
+    self.assertEqual(git(self.root, "rev-parse", "main"), git(self.remote, "rev-parse", "main"))
+
+  def test_main_stops_when_someone_else_changes_main(self):
+    def push_once():
+      if not self.merged:
+        git(self.wt, "push", "-q", "fork", "HEAD:main")
+    for name, polls in {"round merged": GREEN, "round not merged": {"Lint (ruff)": "failure"}}.items():
+      with self.subTest(name=name):
+        git(self.remote, "update-ref", "refs/heads/main", self.start)
+        git(self.root, "reset", "-q", "--hard", self.start)
+        self.polls, self.merged, self.during_ci = [polls], False, push_once
+        code, out, starts = self._main(rounds=2)
+        self.assertEqual((code, len(starts)), (0, 1), out)
+        self.assertIn("someone else changed fork/main", out)
+
+  def test_a_pr_that_was_merged_after_all_is_not_closed(self):
+    self.lost = {("PUT", "merge")}
+    answers = iter([{}] * loop.MERGE_TRIES)  # GitHub cannot be reached during the merge, but can be afterwards
+    real = self._api
+
+    def api(method, path, token, payload=None):
+      status, data = real(method, path, token, payload)
+      return (0, {}) if method == "GET" and path.endswith("/pulls/7") and next(answers, None) is not None else (status, data)
+    with mock.patch.object(loop, "_github_api_json", api):
+      self.assertTrue(self._run()[0])
+    self.assertFalse([c for c in self.calls if c[0] == "PATCH" or c[1].endswith("/comments")])
+
+  def test_main_stops_early_without_a_login(self):
+    with mock.patch.object(loop, "_github_token", lambda: ""):
+      code, out, starts = self._main()
+    self.assertEqual((code, starts), (1, []))
+    self.assertIn("no GitHub login", out)
+
+  def test_main_stops_when_the_remote_is_unreachable(self):
+    git(self.root, "remote", "set-url", "fork", "/nonexistent")
+    code, out, starts = self._main()
+    self.assertEqual((code, starts), (1, []))
+    self.assertIn("fetch failed", out)
+
+  def test_required_checks_are_the_ci_jobs(self):
+    ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    jobs = re.findall(r"^    name: (.+)$", ci, re.M)
+    versions = re.search(r"python: \[(.+)\]", ci).group(1).replace('"', "").split(", ")
+    names = [n.replace("${{ matrix.python }}", v) for n in jobs for v in (versions if "matrix" in n else [""])]
+    self.assertEqual(sorted(names), sorted(loop.REQUIRED_CHECKS))
+
+
+if __name__ == "__main__":
+  unittest.main()

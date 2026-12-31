@@ -10,10 +10,11 @@ Combines:
 - alien-pit (>= 9000 bps, 0 unviable) + py_pit (verify.py mutation ratchet)
 - Optional live DeepSeek paired PELE runs on public synthetic tasks (beam-mini, footing-mini, diaphragm-mini)
 - Hard guardrails: kill switch (~/.pele-improve-kill), USD spend ceiling, verifier-taint rejection,
-  zero auto-merge to main, zero secrets, zero Kaggle submission.
+  merge to the fork's main only through a PR with green CI, zero secrets, zero Kaggle submission.
 """
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import shutil
@@ -150,6 +151,7 @@ def run_independent_review(
 
 
 def _github_api_json(method: str, path: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+  """Returns (HTTP status, answer). The status is 0 if there was no usable answer; never raises for that."""
   url = f"https://api.github.com{path}"
   data = json.dumps(payload).encode("utf-8") if payload is not None else None
   req = urllib.request.Request(
@@ -168,11 +170,115 @@ def _github_api_json(method: str, path: str, token: str, payload: dict | None = 
       body = resp.read().decode("utf-8", errors="replace")
       return resp.status, (json.loads(body) if body.strip() else {})
   except urllib.error.HTTPError as exc:
-    body = exc.read().decode("utf-8", errors="replace")
+    try:
+      body = exc.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException):
+      body = ""
     try:
       return exc.code, json.loads(body)
     except ValueError:
       return exc.code, {"message": body[:200]}
+  except (OSError, http.client.HTTPException, ValueError) as exc:
+    return 0, {"message": f"{type(exc).__name__}: {exc}"}
+
+
+# The checks that the branch rule on main requires; the names of the jobs in .github/workflows/ci.yml.
+REQUIRED_CHECKS = (
+    "Lint (ruff)",
+    "Unit tests (py3.12)",
+    "Unit tests (py3.13)",
+    "Notebook structure check",
+    "Secret scan (gitleaks)",
+    "ArcadeAttest decision gate",
+)
+CI_TIMEOUT_S = 900
+CI_POLL_S = 15
+MERGE_TRIES = 5
+
+
+def _git(*args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+  cmd = ["git", "-C", str(ROOT), *args]
+  try:
+    return proc_tree.run(cmd, timeout=timeout)
+  except subprocess.TimeoutExpired:
+    return subprocess.CompletedProcess(cmd, 124, "", f"git {args[0]} timed out after {timeout:.0f} s")
+
+
+def _github_token() -> str:
+  token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+  gh_bin = os.environ.get("GH_BIN") or shutil.which("gh")
+  if not token and gh_bin:
+    try:
+      token = subprocess.run([gh_bin, "auth", "token"], capture_output=True, text=True, timeout=30).stdout.strip()
+    except subprocess.TimeoutExpired:
+      pass
+  return token
+
+
+def _wait_for_ci(repo_slug: str, sha: str, token: str) -> str:
+  """Waits until every required check on `sha` has passed. Returns "" on success, else the reason."""
+  deadline = time.monotonic() + CI_TIMEOUT_S
+  while True:
+    killed, why = auto_improve.kill_switch_active()
+    if killed:
+      return f"kill switch ({why})"
+    status, data = _github_api_json("GET", f"/repos/{repo_slug}/commits/{sha}/check-runs?per_page=100", token)
+    if status in (401, 404):
+      return f"cannot read CI results (HTTP {status}): {data.get('message', '')}"
+    # Not finished yet: conclusion is None.
+    results = [(r["name"], r["conclusion"]) for r in data.get("check_runs", []) if r["name"] in REQUIRED_CHECKS]
+    bad = sorted({f"{name}: {result}" for name, result in results if result not in (None, "success")})
+    if bad:
+      return "CI failed: " + ", ".join(bad)
+    waiting = [name for name in REQUIRED_CHECKS if {r for n, r in results if n == name} != {"success"}]
+    if not waiting:
+      return ""
+    if time.monotonic() >= deadline:
+      return f"CI not finished after {CI_TIMEOUT_S} s (HTTP {status}), waiting for: {', '.join(waiting)}"
+    time.sleep(CI_POLL_S)
+
+
+def _open_pr(repo_slug: str, branch: str, title: str, body: str, token: str) -> tuple[int, dict]:
+  pulls = f"/repos/{repo_slug}/pulls"
+  status, pr = _github_api_json("POST", pulls, token, {"title": title, "body": body, "head": branch, "base": "main"})
+  if status != 201:  # the answer may have been lost after GitHub created it
+    head = f"{repo_slug.split('/')[0]}:{branch}"
+    found, prs = _github_api_json("GET", f"{pulls}?state=open&head={head}", token)
+    if found == 200 and prs:
+      return 201, prs[0]
+  return status, pr
+
+
+def _merge_pr(pull: str, title: str, sha: str, token: str) -> str:
+  """Squash-merges `sha`. Returns "" once GitHub says it is merged, else the reason."""
+  for attempt in range(MERGE_TRIES):
+    if attempt:
+      time.sleep(CI_POLL_S)
+    # `sha` makes GitHub refuse if the branch is no longer what CI has checked.
+    status, res = _github_api_json("PUT", f"{pull}/merge", token, {"merge_method": "squash", "commit_title": title, "sha": sha})
+    if status == 200 or _github_api_json("GET", pull, token)[1].get("merged"):  # the answer may have been lost
+      return ""
+    if status not in (0, 405) and status < 500:  # 405 also comes shortly after the last check or another merge
+      break
+  return f"merge refused (HTTP {status}): {res.get('message', '')}"
+
+
+def _sync_local_main(remote: str) -> str:
+  """Fast-forwards the checkout to the remote's main. Returns "" if they are now equal, else why not.
+
+  Never discards local work: a person or another agent may be using this checkout.
+  """
+  fetch = _git("fetch", remote, "main")
+  if fetch.returncode != 0:
+    return f"fetch failed: {fetch.stderr.strip()[-120:]}"
+  if _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
+    return "another branch is checked out"
+  ff = _git("merge", "--ff-only", f"{remote}/main")
+  if ff.returncode != 0:
+    return ff.stderr.strip()[-120:]
+  if _git("rev-parse", "HEAD").stdout != _git("rev-parse", f"{remote}/main").stdout:
+    return f"main has commits that are not on {remote}"
+  return ""
 
 
 def _pr_and_merge_to_main(
@@ -183,90 +289,45 @@ def _pr_and_merge_to_main(
     title: str,
     body: str,
 ) -> tuple[bool, bool, str, str]:
-  """Raises a PR and squash-merges into fork main (or fast-forwards fork main if gh/token absent)."""
+  """Raises a PR, waits for green CI and squash-merges it into the fork's main.
+
+  There is no other way into main. If anything fails, the PR is closed and its branch is kept.
+  The worktree is always removed.
+  """
   if repo_slug.strip().lower().startswith("tony-aikit/"):
     return False, False, "", "refused auto PR-merge against upstream tony-aikit/*"
-  dirty = subprocess.run(
-      ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
-      capture_output=True, text=True,
-  ).stdout.strip()
-  if dirty:
-    return False, False, "", "refused auto-merge: main worktree has uncommitted tracked changes"
+  try:
+    token = _github_token()
+    if not token:
+      return False, False, "", f"not merged: no GitHub login for a PR; branch {branch} kept"
+    push = _git("push", "-u", remote, branch, timeout=300)
+    if push.returncode != 0:
+      return False, False, "", f"not merged: push of {branch} failed: {push.stderr.strip()[-120:]}"
+    sha = _git("rev-parse", branch).stdout.strip()
+    status, pr = _open_pr(repo_slug, branch, title, body, token)
+    if status != 201:
+      return False, True, "", f"not merged: PR for {branch} not created (HTTP {status}): {pr.get('message', '')}"
+    number, pr_url = pr["number"], pr["html_url"]
+    pull = f"/repos/{repo_slug}/pulls/{number}"
 
-  pr_url = ""
-  gh_bin = os.environ.get("GH_BIN") or shutil.which("gh") or ""
-  gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-
-  # Try full PR create + squash-merge on GitHub fork when gh CLI or token is available.
-  if gh_bin or gh_token:
-    push_br = subprocess.run(
-        ["git", "-C", str(ROOT), "push", "-u", remote, branch],
-        capture_output=True, text=True, timeout=120,
-    )
-    if push_br.returncode == 0:
-      if gh_bin:
-        cr = subprocess.run(
-            [gh_bin, "pr", "create", "-R", repo_slug, "--base", "main", "--head", branch, "--title", title, "--body", body],
-            capture_output=True, text=True, timeout=60,
-        )
-        if cr.returncode == 0:
-          for ln in cr.stdout.splitlines():
-            if "https://github.com/" in ln:
-              pr_url = ln.strip()
-          mg = subprocess.run(
-              [gh_bin, "pr", "merge", pr_url or branch, "-R", repo_slug, "--squash", "--delete-branch"],
-              capture_output=True, text=True, timeout=60,
-          )
-          if mg.returncode == 0:
-            subprocess.run(["git", "-C", str(ROOT), "fetch", remote, "main"], capture_output=True, timeout=60)
-            subprocess.run(["git", "-C", str(ROOT), "checkout", "main"], capture_output=True)
-            subprocess.run(["git", "-C", str(ROOT), "reset", "--hard", f"{remote}/main"], capture_output=True)
-            subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-            subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
-            return True, True, pr_url, f"PR merged to {repo_slug}:main ({pr_url})"
-      elif gh_token:
-        st, pr_obj = _github_api_json(
-            "POST", f"/repos/{repo_slug}/pulls", gh_token,
-            {"title": title, "body": body, "head": branch, "base": "main"},
-        )
-        pr_num = pr_obj.get("number")
-        pr_url = str(pr_obj.get("html_url") or "")
-        if st in (200, 201) and pr_num:
-          mst, _ = _github_api_json(
-              "PUT", f"/repos/{repo_slug}/pulls/{pr_num}/merge", gh_token,
-              {"merge_method": "squash", "commit_title": title},
-          )
-          if mst == 200:
-            _github_api_json("DELETE", f"/repos/{repo_slug}/git/refs/heads/{branch}", gh_token)
-            subprocess.run(["git", "-C", str(ROOT), "fetch", remote, "main"], capture_output=True, timeout=60)
-            subprocess.run(["git", "-C", str(ROOT), "checkout", "main"], capture_output=True)
-            subprocess.run(["git", "-C", str(ROOT), "reset", "--hard", f"{remote}/main"], capture_output=True)
-            subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-            subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
-            return True, True, pr_url, f"PR #{pr_num} merged to {repo_slug}:main ({pr_url})"
-
-  # Fallback (e.g. standalone launchd without gh/GH_TOKEN): fast-forward fork main & push directly.
-  ff = subprocess.run(
-      ["git", "-C", str(ROOT), "merge", "--ff-only", branch],
-      capture_output=True, text=True,
-  )
-  if ff.returncode != 0:
-    return False, False, pr_url, f"ff-only merge to main failed: {ff.stderr.strip()[:120]}"
-  subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-  subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
-  pushed = False
-  note = "merged into main (fallback; no gh/GH_TOKEN)"
-  if remote:
-    p = subprocess.run(
-        ["git", "-C", str(ROOT), "push", remote, "main"],
-        capture_output=True, text=True, timeout=120,
-    )
-    if p.returncode == 0:
-      pushed = True
-      note = f"merged & pushed to {remote}/main (no gh/GH_TOKEN for PR)"
-    else:
-      note += f" (push failed: {p.stderr.strip()[:100]})"
-  return True, pushed, pr_url, note
+    problem = "loop was stopped"  # stays if a signal ends the wait
+    try:
+      problem = _wait_for_ci(repo_slug, sha, token) or _merge_pr(pull, f"{title} (#{number})", sha, token)
+    finally:
+      if problem and _github_api_json("GET", pull, token)[1].get("merged"):
+        problem = ""  # it was merged after all: the answer was lost, or a signal came right after it
+      if problem:
+        # Close it, or an outage would leave a new open PR behind every round.
+        _github_api_json("POST", f"/repos/{repo_slug}/issues/{number}/comments", token, {"body": f"Closed by the loop: {problem}"})
+        closed = _github_api_json("PATCH", pull, token, {"state": "closed"})[0] == 200
+    if problem:
+      return False, True, pr_url, f"not merged, PR {'closed' if closed else 'STILL OPEN'}: {problem}"
+    _github_api_json("DELETE", f"/repos/{repo_slug}/git/refs/heads/{branch}", token)
+  finally:
+    _git("worktree", "remove", "--force", str(wt_dir))
+  _git("branch", "-D", branch)
+  not_synced = _sync_local_main(remote)
+  return True, True, pr_url, f"PR merged to {repo_slug}:main ({pr_url})" + (f"; local main not updated: {not_synced}" if not_synced else "")
 
 
 def _auto_merge_and_clean(branch: str, wt_dir: Path, auto_push_remote: str) -> tuple[bool, bool, str]:
@@ -493,6 +554,21 @@ def main(argv=None):
     print(f"[pele-loop] STOPPED by kill switch ({why})")
     return 0
 
+  # With --pr-merge-repo, everything starts from the fork's main. Unpushed or unfinished work in this
+  # checkout belongs to someone else and must not end up in the loop's pull requests.
+  remote = args.auto_push or "tuannx"
+  if args.pr_merge_repo and not args.dry_run:
+    problem = _sync_local_main(remote)
+    if not problem and _git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+      problem = "there are uncommitted changes"
+    if problem:
+      problem = f"{ROOT} is not a clean copy of {remote}/main: {problem}"
+    elif not _github_token():
+      problem = "no GitHub login for pull requests"
+    if problem:
+      print(f"[pele-loop] STOPPED before spending anything: {problem}", file=sys.stderr)
+      return 1
+
   rounds = min(max(1, args.rounds), auto_improve.MAX_EMPIRICAL_ROUNDS)
   tasks = tuple(t.strip() for t in args.tasks.split(",") if t.strip() in PUBLIC_TASKS) or ("beam-mini",)
   ledger_path = Path(args.ledger)
@@ -559,7 +635,9 @@ def main(argv=None):
   spend_usd = float((baseline.get("live_pele") or {}).get("total_cost_usd") or 0.0)
   failed_notes = []
   kept_branches = []
-  current_ref = "HEAD"
+  current_ref = f"{remote}/main" if args.pr_merge_repo else "HEAD"
+  measured = _git("rev-parse", current_ref).stdout  # the commit that `baseline` describes
+  merged = False
 
   for r_idx in range(1, rounds + 1):
     killed, why = auto_improve.kill_switch_active()
@@ -569,6 +647,17 @@ def main(argv=None):
     if spend_usd >= args.max_spend_usd:
       print(f"[pele-loop] STOPPED before round {r_idx}: spend ${spend_usd:.4f} >= ceiling ${args.max_spend_usd:.2f}")
       break
+
+    if args.pr_merge_repo:
+      fetch = _git("fetch", remote, "main")
+      if fetch.returncode != 0:
+        print(f"[pele-loop] STOPPED before round {r_idx}: fetch failed: {fetch.stderr.strip()[-120:]}", file=sys.stderr)
+        break
+      # The squash commit of the last round sits directly on the commit measured before it.
+      if _git("rev-parse", f"{current_ref}^" if merged else current_ref).stdout != measured:
+        print(f"[pele-loop] STOPPED before round {r_idx}: someone else changed {current_ref}, the baseline is out of date")
+        break
+      measured = _git("rev-parse", current_ref).stdout
 
     role = ROLES[(r_idx - 1) % len(ROLES)]
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -652,7 +741,6 @@ def main(argv=None):
               ["git", "-C", str(wt_dir), "commit", "-m", commit_msg],
               check=True, capture_output=True, text=True,
           )
-          baseline = cand
           if args.pr_merge_repo:
             pr_body = (
                 f"## Autonomous PELE Harness Improvement (Round {r_idx}, `{role}`)\n\n"
@@ -662,15 +750,20 @@ def main(argv=None):
                 f"- **Independent read-only reviewer:** `APPROVE` — {review_summary or 'n/a'}\n"
             )
             merged, pushed, pr_url, merge_note = _pr_and_merge_to_main(
-                branch, wt_dir, args.auto_push or "tuannx", args.pr_merge_repo, commit_title, pr_body,
+                branch, wt_dir, remote, args.pr_merge_repo, commit_title, pr_body,
             )
-            current_ref = "HEAD" if merged else branch
+            if merged:
+              baseline = cand
+            else:  # the next round starts from main again, not from this change
+              failed_notes.append(f"round {r_idx} ({role}): {merge_note}")
           elif args.auto_merge:
+            baseline = cand
             merged, pushed, merge_note = _auto_merge_and_clean(branch, wt_dir, args.auto_push)
             current_ref = "HEAD" if merged else branch
           else:
-            current_ref = branch
-          kept_branches.append(branch)
+            baseline, current_ref = cand, branch
+          if not merged:
+            kept_branches.append(branch)
 
       entry = {
           "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
