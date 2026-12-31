@@ -255,6 +255,7 @@ class PyPitTests(unittest.TestCase):
           ["xlsx", "--spec", str(deep_j)],
           ["zip"],
           ["zip", "--out", str(td_p / "o.zip")],
+          ["zip", str(deep_j)],
       ):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
@@ -268,6 +269,13 @@ class PyPitTests(unittest.TestCase):
       out_z = td_p / "cli.zip"
       self.assertEqual(pele_deliverables.main(["zip", "--out", str(out_z), str(deep_j)]), 0)
       self.assertTrue(out_z.is_file())
+      # Unknown subcommand (unreachable via real argparse) must fail closed with exit code 1.
+      import argparse
+      from unittest import mock
+      with mock.patch.object(
+          argparse.ArgumentParser, "parse_args",
+          return_value=argparse.Namespace(cmd="other", spec=None, out=None, files=[])):
+        self.assertEqual(pele_deliverables.main([]), 1)
 
   def test_module_import_pins_tools_dir_at_sys_path_index_zero(self):
     import subprocess
