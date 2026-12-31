@@ -230,6 +230,24 @@ class _SilentProcess(_LoopbackProcess):
         self.received.append(data)
 
 
+class _PingFirstProcess(_LoopbackProcess):
+    """A child that emits a server->client request before answering a client call."""
+
+    PING_ID = 9001
+
+    def write(self, data):
+        message = json.loads(data.decode("utf-8"))
+        self.received.append(message)
+        if "id" not in message or "method" not in message:
+            return  # a notification, or the client's own answer to the ping
+        self._out.append((json.dumps({
+            "jsonrpc": "2.0", "id": self.PING_ID, "method": "ping",
+        }) + "\n").encode("utf-8"))
+        self._out.append((json.dumps({
+            "jsonrpc": "2.0", "id": message["id"], "result": {"ok": True},
+        }) + "\n").encode("utf-8"))
+
+
 class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
     """The stdio client must frame JSON-RPC and render content like the gateway."""
 
@@ -313,6 +331,93 @@ class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
         message = str(ctx.exception)
         self.assertIn("closed its output", message)
         self.assertIn("fatal: bad config", message)
+
+    async def test_server_initiated_request_is_answered_so_the_server_never_waits(
+        self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        proc = _PingFirstProcess()
+        server.proc = proc
+        self.assertEqual(await server.rpc("tools/list"), {"ok": True})
+        answers = [m for m in proc.received if m.get("id") == proc.PING_ID]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0]["error"]["code"], -32601)
+        self.assertNotIn("result", answers[0])
+
+    async def test_write_reports_a_missing_process_or_stdin_as_an_mcp_error(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        with self.assertRaises(serve.taskbridge.MCPError) as ctx:
+            await server._write({"jsonrpc": "2.0", "method": "tools/list"})
+        self.assertIn("not running", str(ctx.exception))
+        proc = _LoopbackProcess()
+        proc.stdin = None
+        server.proc = proc
+        with self.assertRaises(serve.taskbridge.MCPError):
+            await server._write({"jsonrpc": "2.0", "method": "tools/list"})
+        self.assertEqual(proc.received, [])
+
+    async def test_read_reply_requires_a_live_process_with_stdout(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        with self.assertRaises(AssertionError):
+            await server._read_reply("tools/list", 1)
+        server.proc = SimpleNamespace(stdout=None)
+        with self.assertRaises(AssertionError):
+            await server._read_reply("tools/list", 1)
+
+    async def test_output_eof_yields_to_the_loop_without_sleeping(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        server.proc = _SilentProcess([b""])
+        with mock.patch.object(serve.asyncio, "sleep", new=mock.AsyncMock()) as sleeper:
+            with self.assertRaises(serve.taskbridge.MCPError):
+                await server.rpc("tools/list")
+        sleeper.assert_awaited_with(0)
+
+    async def test_rpc_without_a_process_names_the_method_and_says_not_running(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        with self.assertRaises(serve.taskbridge.MCPError) as ctx:
+            await server.rpc("tools/list")
+        self.assertEqual(str(ctx.exception), "tools/list: stdio server loop is not running")
+
+    async def test_rpc_refuses_after_close_even_with_a_process_attached(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        proc = _LoopbackProcess()
+        server.proc = proc
+        server._closed = True
+        with self.assertRaises(serve.taskbridge.MCPError):
+            await server.rpc("tools/list")
+        self.assertEqual(proc.received, [])
+
+    async def test_output_eof_closes_the_server_while_other_errors_keep_it_open(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        server.proc = _SilentProcess([b""])
+        with self.assertRaises(serve.taskbridge.MCPError) as ctx:
+            await server.rpc("tools/list")
+        self.assertIn("closed its output", str(ctx.exception))
+        self.assertTrue(server._closed)
+        self.assertIsNone(server.proc)
+
+        other = self.stdio_server(session=SimpleNamespace(workdir=None))
+        proc = _LoopbackProcess()
+        other.proc = proc
+
+        async def refuse(_message):
+            raise serve.taskbridge.MCPError("closed its input: pipe gone")
+
+        other._write = refuse
+        with self.assertRaises(serve.taskbridge.MCPError):
+            await other.rpc("tools/list")
+        self.assertFalse(other._closed)
+        self.assertIs(other.proc, proc)
+
+    async def test_close_marks_the_server_closed_and_is_idempotent(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        proc = _LoopbackProcess()
+        server.proc = proc
+        await server.close()
+        self.assertTrue(server._closed)
+        self.assertIsNone(server.proc)
+        self.assertEqual(proc.returncode, 0)
+        await server.close()
+        self.assertTrue(server._closed)
 
 
 class RunLocalMCPSpecTests(unittest.TestCase):
