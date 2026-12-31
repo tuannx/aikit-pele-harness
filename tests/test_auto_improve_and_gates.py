@@ -490,6 +490,72 @@ class WorkflowAndGateTests(unittest.TestCase):
       else:
         os.environ["PELE_IMPROVE_KILL"] = prev
 
+  def test_kill_switch_table_all_branches(self):
+    """Table-driven: env var, explicit PELE_IMPROVE_KILL_FILE, HOME default file, and the no-kill path."""
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("PELE_IMPROVE_KILL")}
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      home = tmp_path / "home"
+      home.mkdir()
+      explicit = tmp_path / "explicit-kill"
+      cases = [
+          ("env=1", {"PELE_IMPROVE_KILL": "1"}, [], True),
+          ("env=true", {"PELE_IMPROVE_KILL": "true"}, [], True),
+          ("env=YES padded", {"PELE_IMPROVE_KILL": " YES "}, [], True),
+          ("env=0 is not a kill", {"PELE_IMPROVE_KILL": "0"}, [], False),
+          ("HOME kill file", {}, [home / ".pele-improve-kill"], True),
+          ("explicit kill file", {"PELE_IMPROVE_KILL_FILE": str(explicit)}, [explicit], True),
+          ("explicit file missing", {"PELE_IMPROVE_KILL_FILE": str(explicit)}, [], False),
+          ("empty env falls back to HOME", {"PELE_IMPROVE_KILL_FILE": ""}, [], False),
+          ("no kill switch at all", {}, [], False),
+      ]
+      for name, env, files, expected in cases:
+        with self.subTest(case=name):
+          for leftover in (home / ".pele-improve-kill", explicit):
+            leftover.unlink(missing_ok=True)
+          for f in files:
+            f.write_text("kill\n")
+          with mock.patch.dict(os.environ, {**base_env, **env}, clear=True), mock.patch.object(auto_improve, "HOME", home):
+            active, why = auto_improve.kill_switch_active()
+          self.assertEqual(active, expected, (name, why))
+          self.assertEqual(bool(why), expected, (name, why))
+
+  def test_collect_changes_snapshots_worktree_without_git_env_leak(self):
+    """collect_changes succeeds on a dirty tree and ignores GIT_* inherited from the caller's environment."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PELE_IMPROVE_KILL"))}
+    env = {
+        **clean, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+
+    def run(cwd, *args):
+      return subprocess.run(["git", "-C", str(cwd), *args], env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+    with tempfile.TemporaryDirectory() as tmp:
+      repo = Path(tmp) / "repo"
+      repo.mkdir()
+      run(repo, "init", "-q", "-b", "main")
+      (repo / "a.txt").write_text("1\n")
+      run(repo, "add", "-A")
+      run(repo, "commit", "-qm", "base")
+      base = run(repo, "rev-parse", "HEAD")
+      (repo / "a.txt").write_text("1\n2\n")
+      (repo / "new.txt").write_text("new\n")
+      # A caller-provided GIT_OBJECT_DIRECTORY (an empty store) would hide every object if GIT_* were not filtered.
+      empty_store = Path(tmp) / "empty-objects"
+      empty_store.mkdir()
+      poisoned = {**clean, "GIT_OBJECT_DIRECTORY": str(empty_store)}
+      with mock.patch.dict(os.environ, poisoned, clear=True):
+        paths, patch, tree = auto_improve.collect_changes(repo, repo, base)
+      self.assertEqual(sorted(paths), ["a.txt", "new.txt"])
+      self.assertIn("+2", patch)
+      self.assertIn("new.txt", patch)
+      self.assertTrue(tree)
+      link = Path(tmp) / "linked-wt"
+      link.symlink_to(repo, target_is_directory=True)
+      with self.assertRaisesRegex(RuntimeError, "link"):
+        auto_improve.collect_changes(repo, link, base)
+
   def test_synthetic_public_benchmark_scores_perfect_offline(self):
     res = auto_improve.run_synthetic_public_benchmark()
     self.assertTrue(res["all_perfect"], res)
