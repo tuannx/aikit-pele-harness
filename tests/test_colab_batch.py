@@ -613,6 +613,82 @@ class ColabBatchTests(unittest.TestCase):
         self.assertEqual(colab_cmds, [])
         self.assertNotIn("stopping Colab session", text)
 
+    def test_remote_new_failure_flushes_print_reports_stdout_and_stops_the_vm(self):
+        # guards the `allocated = True` + allocating print's `flush=True`, the
+        # `subprocess.run(base + ["new", ...], capture_output=True, text=True)` kwargs,
+        # and the `(res.stderr or res.stdout)` order in the "colab new failed" message
+        runs = []
+        printed = []
+
+        def fake_run(cmd, **kwargs):
+            runs.append((list(cmd), dict(kwargs)))
+            if cmd[0] == "git" and "archive" in cmd:
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"archive")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 0, "deadbeef\n", "")
+            if "new" in cmd:
+                # empty stderr: the error text must fall back to stdout
+                return subprocess.CompletedProcess(cmd, 1, "new stdout detail", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"GEMINI_API_KEY": "not-a-real-key"}), \
+                mock.patch.object(colab_batch.subprocess, "run", side_effect=fake_run), \
+                mock.patch("builtins.print",
+                           side_effect=lambda *a, **k: printed.append((a, k))):
+            rc = colab_batch.main([
+                "remote", "--out", os.path.join(d, "grid.json"), "--session", "pele-test",
+                "--colab", "/fake/colab", "--repeats", "1", "--arms", "v1",
+            ])
+        self.assertEqual(rc, 1)
+        texts = [str(p[0][0]) for p in printed if p[0]]
+        allocating = [p for p in printed
+                      if p[0] and "allocating ephemeral CPU Colab VM" in str(p[0][0])]
+        self.assertEqual(len(allocating), 1)
+        self.assertIn("session pele-test", str(allocating[0][0][0]))
+        self.assertIs(allocating[0][1].get("flush"), True)
+        new_kwargs = [r for r in runs
+                      if r[0][0] == "/fake/colab" and "new" in r[0]][0][1]
+        self.assertIs(new_kwargs["capture_output"], True)
+        self.assertIs(new_kwargs["text"], True)
+        errors = [t for t in texts if "colab new failed" in t]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("colab new failed: new stdout detail", errors[0])
+        # the VM was flagged allocated before `colab new`, so the finally still stops it
+        stop_cmds = [c for c, _ in runs if c[0] == "/fake/colab" and "stop" in c]
+        self.assertEqual(len(stop_cmds), 1)
+        self.assertIn("pele-test", stop_cmds[0])
+
+    def test_remote_upload_print_is_flushed_after_a_successful_new(self):
+        # guards `print(f"[remote] uploading {archive.name} ...", flush=True)`
+        printed = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "git" and "archive" in cmd:
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"archive")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 0, "deadbeef\n", "")
+            if "download" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "download failed")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"GEMINI_API_KEY": "not-a-real-key"}), \
+                mock.patch.object(colab_batch.subprocess, "run", side_effect=fake_run), \
+                mock.patch("builtins.print",
+                           side_effect=lambda *a, **k: printed.append((a, k))):
+            rc = colab_batch.main([
+                "remote", "--out", os.path.join(d, "grid.json"), "--session", "pele-test",
+                "--colab", "/fake/colab", "--repeats", "1", "--arms", "v1",
+            ])
+        self.assertEqual(rc, 1)
+        uploads = [p for p in printed if p[0] and "uploading" in str(p[0][0])]
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("pele-repo.tar.gz", str(uploads[0][0][0]))
+        self.assertIs(uploads[0][1].get("flush"), True)
+
 
 if __name__ == "__main__":
     unittest.main()
