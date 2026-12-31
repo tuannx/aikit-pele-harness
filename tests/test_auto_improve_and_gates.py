@@ -1101,6 +1101,59 @@ class WorkflowAndGateTests(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "nested git repository"):
         auto_improve.collect_changes(repo, repo, base)
 
+  def test_probe_ecosystem_harnesses_exact_paths_and_head_edges(self):
+    """Kills Div->Mult in probe_ecosystem_harnesses path joins (alien-harness, alien-pit,
+    pit-flaky-mcp, TTHE, vACT, oss-maintainer-agent) and covers present/non-repo/absent edges."""
+    with tempfile.TemporaryDirectory() as td:
+      scratch = Path(td) / "scratch"
+      expected = [
+          ("alien", scratch / "alienlang" / "alien"),
+          ("alien-harness", scratch / "alienlang" / "alien-harness"),
+          ("alien-sci", scratch / "alienlang" / "alien-sci"),
+          ("alien-pit", scratch / "alien-pit"),
+          ("pit-flaky-mcp", scratch / "pit-flaky-mcp"),
+          ("TTHE", scratch / "TTHE"),
+          ("vACT", scratch / "vACT"),
+          ("oss-maintainer-agent", scratch / "oss-maintainer-agent"),
+          ("herdr-jev", scratch / "herdr-jev"),
+      ]
+      paths_by_name = dict(expected)
+      # Only TTHE is a valid git repo; alien-pit exists but git fails there; the rest are absent.
+      (scratch / "TTHE").mkdir(parents=True)
+      (scratch / "alien-pit").mkdir()
+      calls = []
+
+      def fake_run(cmd, **kw):
+        calls.append((list(cmd), kw))
+        if cmd == ["git", "-C", str(scratch / "TTHE"), "rev-parse", "--short", "HEAD"]:
+          return types.SimpleNamespace(returncode=0, stdout="abc1234\n")
+        return types.SimpleNamespace(returncode=128, stdout="")
+
+      with mock.patch.object(auto_improve, "SCRATCH", scratch), \
+          mock.patch.object(auto_improve, "DEFAULT_ALIEN_DIR", paths_by_name["alien"]), \
+          mock.patch.object(auto_improve, "DEFAULT_ALIEN_SCI_DIR", paths_by_name["alien-sci"]), \
+          mock.patch.object(auto_improve.subprocess, "run", side_effect=fake_run):
+        out = auto_improve.probe_ecosystem_harnesses()
+
+      self.assertEqual(list(out.keys()), [name for name, _ in expected])
+      present = {"alien-pit", "TTHE"}
+      for name, path in expected:
+        with self.subTest(entry=name):
+          self.assertEqual(out[name]["path"], str(path))
+          self.assertEqual(out[name]["present"], name in present)
+      self.assertEqual(out["TTHE"]["head"], "abc1234")
+      self.assertIsNone(out["alien-pit"]["head"])
+      self.assertIsNone(out["vACT"]["head"])
+      self.assertIsNone(out["alien"]["head"])
+      # git is probed only for existing directories, in declaration order, with capture/text flags.
+      self.assertEqual([c[0] for c in calls], [
+          ["git", "-C", str(scratch / "alien-pit"), "rev-parse", "--short", "HEAD"],
+          ["git", "-C", str(scratch / "TTHE"), "rev-parse", "--short", "HEAD"],
+      ])
+      for _, kw in calls:
+        self.assertTrue(kw.get("capture_output"))
+        self.assertTrue(kw.get("text"))
+
 
 if __name__ == "__main__":
   unittest.main()
