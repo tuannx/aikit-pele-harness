@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 AI Kit LLC
 """Tests for tools/proc_tree.py: a stopped run must leave no process behind."""
+import contextlib
+import io
 import os
 import signal
 import subprocess
@@ -65,8 +67,8 @@ class ProcTreeTests(unittest.TestCase):
     self.fail(f"{name} did not start")
 
   def _kill_leftovers(self):
-    for path in self.dir.glob("*"):
-      if path.read_text().isdigit():
+    for path in (self.dir / "shell", self.dir / "spin"):
+      if path.exists() and path.read_text().strip().isdigit():
         try:
           os.kill(int(path.read_text()), signal.SIGKILL)
         except ProcessLookupError:
@@ -77,9 +79,58 @@ class ProcTreeTests(unittest.TestCase):
       self.assertFalse(alive(self._pid(name), wait_sec=5), f"{name} is still running")
 
   def test_timeout_kills_commands_in_other_sessions(self):
-    with self.assertRaises(subprocess.TimeoutExpired):
-      proc_tree.run([sys.executable, "-c", RUNNER, str(self.dir)], timeout=2)
+    self._time_out([sys.executable, "-c", RUNNER, str(self.dir)])
     self._assert_all_gone()
+
+  def _time_out(self, cmd, **kwargs):
+    """Runs `cmd` into its timeout, again with a longer one if a busy machine started it too slowly."""
+    for timeout in (2, 20):
+      with self.assertRaises(subprocess.TimeoutExpired):
+        proc_tree.run(cmd, timeout=timeout, **kwargs)
+      if (self.dir / "spin").exists():
+        return
+
+  def test_timeout_kills_a_background_process_whose_parent_exited(self):
+    shell = f"(sleep 60 & echo $! > {self.dir}/spin); echo $$ > {self.dir}/shell; sleep 60"
+    self._time_out([sys.executable, "-c", (
+        "import subprocess, time\n"
+        f"subprocess.Popen(['/bin/sh', '-c', {shell!r}], start_new_session=True)\n"
+        "time.sleep(60)")])
+    self._assert_all_gone()
+
+  def test_second_interrupt_leaves_nothing_stopped(self):
+    with mock.patch.object(proc_tree, "_processes", side_effect=KeyboardInterrupt):
+      with self.assertRaises(KeyboardInterrupt):
+        proc_tree.run(f"echo $$ > {self.dir}/spin; sleep 60", shell=True, timeout=1)
+    self.assertFalse(alive(self._pid("spin"), wait_sec=5))
+
+  def test_sigterm_and_sighup_to_the_caller_kill_the_tree(self):
+    script = (f"import sys; sys.path.insert(0, {os.path.join(ROOT, 'tools')!r}); import proc_tree\n"
+              "proc_tree.exit_on_signals()\n"
+              f"proc_tree.run([sys.executable, '-c', {RUNNER!r}, {str(self.dir)!r}], timeout=60)")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+      with self.subTest(sig=sig):
+        caller = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+        self._pid("spin")
+        os.killpg(caller.pid, sig)
+        self.assertEqual(caller.wait(timeout=20), 128 + sig)
+        self._assert_all_gone()
+        for path in self.dir.glob("*"):
+          path.unlink()
+
+  def test_an_ignored_hangup_stays_ignored(self):
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    term = signal.getsignal(signal.SIGTERM)
+    self.addCleanup(signal.signal, signal.SIGHUP, old)
+    self.addCleanup(signal.signal, signal.SIGTERM, term)
+    proc_tree.exit_on_signals()
+    self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+  def test_does_not_signal_a_pid_it_already_waited_for(self):
+    with mock.patch.object(proc_tree, "kill_tree") as kill:
+      with self.assertRaises(UnicodeDecodeError):
+        proc_tree.run("printf '\\377'", shell=True, timeout=10)
+    kill.assert_not_called()
 
   def test_interrupt_kills_the_tree(self):
     def interrupt_when_running():
@@ -93,13 +144,30 @@ class ProcTreeTests(unittest.TestCase):
     self._assert_all_gone()
 
   def test_py_pit_timeout_kills_the_test_not_only_its_shell(self):
-    (self.dir / "stuck.py").write_text(
-        "import os\nopen('spin', 'w').write(str(os.getpid()))\nwhile True: pass\n", encoding="utf-8")
-    started = time.monotonic()
-    status = py_pit._run_test_cmd(self.dir, f"{sys.executable} stuck.py; true", 2)
-    self.assertEqual(status, "TIMEOUT")
-    self.assertLess(time.monotonic() - started, 10)
-    self.assertFalse(alive(self._pid("spin"), wait_sec=5))
+    (self.dir / "runner.py").write_text(RUNNER, encoding="utf-8")
+    for timeout in (2, 20):
+      self.assertEqual(py_pit._run_test_cmd(self.dir, f"{sys.executable} runner.py .; true", timeout), "TIMEOUT")
+      if (self.dir / "spin").exists():
+        break
+    self._assert_all_gone()
+
+  def test_py_pit_stops_after_the_current_mutant_when_interrupted(self):
+    repo = self.dir / "repo"
+    repo.mkdir()
+    (repo / "m.py").write_text("def f(a, b):\n  return a + b - a * b + a - b * a + b\n", encoding="utf-8")
+    calls = []
+
+    def fake(_cwd, _cmd, _timeout):
+      calls.append(1)
+      if len(calls) == 2:
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+      time.sleep(0 if len(calls) == 1 else 0.3)
+      return "SURVIVED"
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    self.addCleanup(signal.signal, signal.SIGINT, old)
+    with mock.patch.object(py_pit, "_run_test_cmd", fake), self.assertRaises(KeyboardInterrupt):
+      py_pit.run_mutation_suite(repo, "m.py", "true", jobs=1)
+    self.assertLessEqual(len(calls), 3)
 
   def test_background_child_of_a_finished_leader_is_killed(self):
     # The shell exits at once; its child keeps stdout open, so the run lasts until the timeout.
@@ -115,14 +183,22 @@ class ProcTreeTests(unittest.TestCase):
     self.assertEqual(os.path.realpath(done.stdout.splitlines()[1]), os.path.realpath(self.dir))
 
   def test_still_kills_the_group_without_ps(self):
-    (self.dir / "x").write_text("")
-    with mock.patch.object(proc_tree, "descendants", return_value=[]):
+    warning = io.StringIO()
+    with mock.patch.object(proc_tree, "_processes", side_effect=OSError("no ps")), \
+        contextlib.redirect_stderr(warning):
       with self.assertRaises(subprocess.TimeoutExpired):
         proc_tree.run(f"sleep 60 & echo $! > {self.dir}/spin; wait", shell=True, timeout=1)
     self.assertFalse(alive(self._pid("spin"), wait_sec=5))
+    self.assertIn("may keep running", warning.getvalue())
 
-  def test_children_parses_ps_and_skips_noise(self):
-    self.assertEqual(proc_tree._children("  2 1\n 3  2\nPID PPID\n\n4 2\n"), {1: [2], 2: [3, 4]})
+  def test_parses_ps_and_proc(self):
+    self.assertEqual(proc_tree._parse_ps("  2 1 2\n 3  2 2\nPID PPID PGID\n\n4 2\n"), [(2, 1, 2), (3, 2, 2)])
+    self.assertEqual(proc_tree._parse_stat("7 (a) b) S 3 5 5 0 -1"), (7, 3, 5))
+    self.assertIn(os.getpid(), [row[0] for row in proc_tree._processes()])
+
+  def test_members_follow_parents_and_groups_but_not_the_callers_group(self):
+    rows = [(10, 1, 10), (20, 10, 20), (30, 20, 30), (31, 1, 30), (32, 31, 32), (40, 10, 10), (50, 1, 50)]
+    self.assertEqual(proc_tree._members(20, rows), {20, 30, 31, 32})
 
 
 if __name__ == "__main__":

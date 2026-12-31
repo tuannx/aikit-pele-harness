@@ -675,4 +675,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+  proc_tree.exit_on_signals()
   sys.exit(main())
