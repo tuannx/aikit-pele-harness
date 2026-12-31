@@ -631,6 +631,11 @@ class PeleCalcMCPTests(unittest.TestCase):
         ("rc-beam-aci318", "rebar_schedule.xlsx", False, 19),
         ("hvac-psychrometrics-ahu", "ahu_balance.xlsx", False, 21),
         ("retaining-wall-seismic-mo", None, True, 19),
+        ("wind-load-asce7", "wind_schedule.xlsx", False, 14),
+        ("fire-sprinkler-nfpa13", "hydraulics_nfpa13.xlsx", False, 17),
+        ("stormwater-rational-detention", None, True, 13),
+        ("electrical-feeder-voltage-drop", "feeder_schedule.xlsx", False, 15),
+        ("pile-group-geotech", None, True, 15),
     ):
       mod = _load_grader(task_name)
       ref = mod.reference()
@@ -645,7 +650,12 @@ class PeleCalcMCPTests(unittest.TestCase):
         if xlsx_name:
           write_minimal_xlsx(os.path.join(out_dir, xlsx_name))
         if is_zip:
-          csv_name = "checks.csv" if task_name == "retaining-wall-seismic-mo" else "summary.csv"
+          csv_map = {
+              "retaining-wall-seismic-mo": "checks.csv",
+              "stormwater-rational-detention": "hydrology.csv",
+              "pile-group-geotech": "pile_summary.csv",
+          }
+          csv_name = csv_map.get(task_name, "summary.csv")
           with zipfile.ZipFile(os.path.join(out_dir, "submission.zip"), "w") as zf:
             zf.writestr("results.json", json.dumps(ref))
             zf.writestr("report.md", rep_text)

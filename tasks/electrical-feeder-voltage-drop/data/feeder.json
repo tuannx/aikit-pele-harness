@@ -1,0 +1,26 @@
+{
+  "project": "3-Phase 480V Data Center UPS Feeder — Ampacity, Voltage Drop & Fault Current",
+  "system": {
+    "voltage_LL_V": 480.0,
+    "active_load_kW": 320.0,
+    "power_factor": 0.92,
+    "continuous_factor": 1.25,
+    "one_way_length_m": 95.0,
+    "parallel_sets_per_phase": 2,
+    "temp_derating_Ft": 0.91,
+    "bundling_derating_Fa": 0.80,
+    "max_voltage_drop_pct": 3.0
+  },
+  "conductors": [
+    {"size": "250 kcmil", "base_ampacity_A": 255.0, "R_ohm_per_km": 0.171, "X_ohm_per_km": 0.135},
+    {"size": "350 kcmil", "base_ampacity_A": 310.0, "R_ohm_per_km": 0.125, "X_ohm_per_km": 0.131},
+    {"size": "500 kcmil", "base_ampacity_A": 380.0, "R_ohm_per_km": 0.089, "X_ohm_per_km": 0.128},
+    {"size": "600 kcmil", "base_ampacity_A": 420.0, "R_ohm_per_km": 0.075, "X_ohm_per_km": 0.126},
+    {"size": "750 kcmil", "base_ampacity_A": 475.0, "R_ohm_per_km": 0.062, "X_ohm_per_km": 0.124}
+  ],
+  "upstream_transformer": {
+    "rating_kVA": 1500.0,
+    "impedance_pct": 5.75,
+    "breaker_aic_kA": 65.0
+  }
+}

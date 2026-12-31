@@ -1,0 +1,30 @@
+{
+  "project": "ASCE 7-22 MWFRS Wind Loads — 3-Level Enclosed Rigid Building",
+  "building": {
+    "width_B_m": 24.0,
+    "length_L_m": 36.0,
+    "total_height_H_m": 18.0,
+    "bands": [
+      {"level": 1, "z_top_m": 6.0,  "band_height_m": 6.0, "centroid_z_m": 3.0},
+      {"level": 2, "z_top_m": 12.0, "band_height_m": 6.0, "centroid_z_m": 9.0},
+      {"level": 3, "z_top_m": 18.0, "band_height_m": 6.0, "centroid_z_m": 15.0}
+    ]
+  },
+  "wind": {
+    "V_m_s": 48.0,
+    "alpha": 9.5,
+    "zg_m": 274.32,
+    "z_min_m": 4.57,
+    "Kzt": 1.0,
+    "Kd": 0.85,
+    "Ke": 1.0,
+    "G": 0.85,
+    "GCpi": 0.18,
+    "Cp_windward": 0.80,
+    "Cp_leeward": -0.35,
+    "Cp_roof": -0.90
+  },
+  "criteria": {
+    "allowable_base_shear_kN": 750.0
+  }
+}

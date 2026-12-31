@@ -1,0 +1,26 @@
+{
+  "project": "3x3 Driven Pipe Pile Group — Layered Shaft/Tip Capacity, Group Efficiency & Elastic Shortening",
+  "group": {
+    "rows_m": 3,
+    "cols_n": 3,
+    "pile_diameter_D_m": 0.50,
+    "pile_length_L_m": 16.0,
+    "spacing_s_m": 1.50,
+    "working_load_kN": 5400.0,
+    "required_FS": 2.5,
+    "composite_Ep_GPa": 28.0,
+    "load_dist_xi": 0.65,
+    "allowable_shortening_mm": 12.0
+  },
+  "soil": {
+    "clay_length_L1_m": 10.0,
+    "clay_su_kPa": 65.0,
+    "clay_alpha": 0.62,
+    "sand_length_L2_m": 6.0,
+    "sand_sigma_vp_avg_kPa": 145.0,
+    "sand_beta": 0.48,
+    "tip_sigma_vp_kPa": 180.0,
+    "tip_Nq_star": 45.0,
+    "tip_limit_ql_kPa": 8500.0
+  }
+}

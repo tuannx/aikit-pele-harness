@@ -47,6 +47,11 @@ PUBLIC_TASKS = (
     "rc-beam-aci318",
     "hvac-psychrometrics-ahu",
     "retaining-wall-seismic-mo",
+    "wind-load-asce7",
+    "fire-sprinkler-nfpa13",
+    "stormwater-rational-detention",
+    "electrical-feeder-voltage-drop",
+    "pile-group-geotech",
 )
 PIT_TARGETS = {
     "verify.py": "tests/test_verify_paths.py tests/test_verify_formats.py",

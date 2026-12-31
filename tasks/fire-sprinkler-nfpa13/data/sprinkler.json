@@ -1,0 +1,26 @@
+{
+  "project": "NFPA 13 Wet-Pipe Sprinkler Hydraulics & Fire Pump Boost Sizing",
+  "hazard": {
+    "design_density_gpm_ft2": 0.20,
+    "remote_area_ft2": 1500.0,
+    "coverage_per_head_ft2": 130.0,
+    "k_factor_gpm_sqrt_psi": 8.0,
+    "min_head_pressure_psi": 7.0,
+    "hose_stream_gpm": 250.0
+  },
+  "piping": {
+    "hazen_williams_C": 120.0,
+    "internal_diameter_in": 4.026,
+    "equivalent_length_ft": 310.0,
+    "elevation_rise_ft": 28.0,
+    "psi_per_ft": 0.4331
+  },
+  "water_supply": {
+    "static_psi": 62.0,
+    "residual_psi": 44.0,
+    "test_flow_gpm": 800.0
+  },
+  "fire_pump": {
+    "efficiency": 0.72
+  }
+}

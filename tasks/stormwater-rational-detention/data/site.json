@@ -1,0 +1,19 @@
+{
+  "project": "Site Stormwater — Rational Peak Runoff, Detention Pond & Manning Culvert Sizing",
+  "subcatchments": [
+    {"name": "Impervious", "area_ha": 2.1, "C": 0.90},
+    {"name": "Gravel",     "area_ha": 0.9, "C": 0.55},
+    {"name": "Landscape",  "area_ha": 1.2, "C": 0.25}
+  ],
+  "hydrology": {
+    "C_pre_dev": 0.30,
+    "intensity_mm_per_hr": 118.0,
+    "storm_duration_min": 45.0
+  },
+  "culvert": {
+    "manning_n": 0.013,
+    "slope_m_per_m": 0.006,
+    "min_self_cleansing_v_m_s": 0.75,
+    "catalog_diameters_mm": [450, 600, 750, 900, 1050]
+  }
+}

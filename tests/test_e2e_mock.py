@@ -2,6 +2,7 @@
 # Copyright (c) 2026 AI Kit LLC
 """End-to-end test of run_local.py -> serve.solve -> LocalSession -> verify -> grader,
 against a scripted fake OpenAI-compatible server. Needs no API key and no network."""
+import importlib.util
 import json
 import os
 import shlex
@@ -13,8 +14,17 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-sys.path.insert(0, os.path.join(ROOT, "tasks", "beam-mini"))
-import grader  # noqa: E402
+
+
+def _load_beam_mini_grader():
+  path = os.path.join(ROOT, "tasks", "beam-mini", "grader.py")
+  spec = importlib.util.spec_from_file_location("beam_mini_grader_e2e", path)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+grader = _load_beam_mini_grader()
 
 
 def tool_call(name, args, n):
