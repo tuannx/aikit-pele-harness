@@ -324,6 +324,59 @@ class PyPitTests(unittest.TestCase):
     self.assertEqual(run_paired_bench._default_min_interval("gemini"), "4.5")
     self.assertEqual(run_paired_bench._default_min_interval("auto"), "0.2")
 
+  def test_run_paired_bench_run_one_command_and_env_table(self):
+    import json
+    import subprocess
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+    root = Path(run_paired_bench.ROOT)
+    # Each row drives _run_one end-to-end with a stubbed subprocess.run and pins:
+    # - `arm == "b0"` picks --no-verify vs the pele-calc --mcp-server spec,
+    # - `mcp_mode == "catalog"` is the only branch that sets DIRECT_MCP_CHARS=0,
+    # - the NamedTemporaryFile(delete=False) out path still exists when the
+    #   subprocess starts (delete=True removes it before the command runs),
+    # - every `ROOT / ...` join stays a true Path division (Div->Mult raises).
+    cases = [
+        # arm, mcp_mode, want_no_verify, want_mcp_server, want_direct_chars
+        ("b0", "catalog", True, False, None),
+        ("v1", "catalog", False, True, "0"),
+        ("v1", "direct", False, True, None),
+    ]
+    for arm, mcp_mode, want_no_verify, want_mcp, want_chars in cases:
+      captured = {}
+
+      def fake_run(cmd, cwd, env, capture_output, text, timeout, _cap=captured):
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        _cap["cmd"] = list(cmd)
+        _cap["env"] = dict(env)
+        _cap["out_preexisting"] = out_path.is_file()
+        out_path.write_text(json.dumps({
+            "grade": {"score": 1.0, "checks": {"c1": True}},
+            "tokens": {"calls": 3, "input": 1000, "cached": 250, "output": 100},
+        }), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+      with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("DIRECT_MCP_CHARS", None)
+        with mock.patch.object(run_paired_bench.subprocess, "run", side_effect=fake_run):
+          row = run_paired_bench._run_one(arm, "beam-mini", "gemini-3.5-flash-lite", 15, mcp_mode, provider="auto", timeout_sec=30)
+      self.assertEqual(row["score"], 1.0, (arm, mcp_mode))
+      self.assertEqual(row["calls"], 3, (arm, mcp_mode))
+      self.assertEqual(row["rc"], 0, (arm, mcp_mode))
+      self.assertIsNone(row["error"], (arm, mcp_mode))
+      self.assertTrue(captured["out_preexisting"], (arm, mcp_mode))
+      cmd = captured["cmd"]
+      self.assertIn(str(root / "run_local.py"), cmd, (arm, mcp_mode))
+      self.assertIn(str(root / "tasks" / "beam-mini"), cmd, (arm, mcp_mode))
+      self.assertEqual(cmd[cmd.index("--provider") + 1], "gemini", (arm, mcp_mode))
+      self.assertEqual(cmd[cmd.index("--min-interval") + 1], "4.5", (arm, mcp_mode))
+      self.assertEqual("--no-verify" in cmd, want_no_verify, (arm, mcp_mode))
+      self.assertEqual("--mcp-server" in cmd, want_mcp, (arm, mcp_mode))
+      if want_mcp:
+        spec = cmd[cmd.index("--mcp-server") + 1]
+        self.assertIn(str(root / "tools" / "pele_calc_mcp.py"), spec, (arm, mcp_mode))
+      self.assertEqual(captured["env"].get("DIRECT_MCP_CHARS"), want_chars, (arm, mcp_mode))
+
   def test_run_paired_bench_import_pins_tools_dir_at_sys_path_index_zero(self):
     import subprocess
     tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
