@@ -121,9 +121,12 @@ balance check. Batch your work to spend fewer calls: issue every independent too
 tool calls) instead of one per turn, use a tool's batch/cases argument when it has one, and never repeat a call with \
 identical arguments. When the task's own tools already compute a quantity (a beam, a unit conversion, \
 hydraulics or a fire check), call that tool once with its full SI input list instead of recomputing it in bash, and \
-converting several quantities at once is one call, not one call each. Write each deliverable exactly where and in \
-the format the task asks, then open it again to check it. When you are done, reply without calling a tool: a \
-short summary of each deliverable, where it is, and the key results.{mcp}"""
+converting several quantities at once is one call, not one call each. Build all deliverables (`results.json`, `.xlsx`, \
+`.zip`, `report.md`) in ONE python script (use stdlib `zipfile` for `.xlsx`/`.zip` when `openpyxl` is absent; never \
+waste calls probing packages one-by-one or writing custom `.xlsx` formula-parser scripts—the harness audits `.xlsx`, \
+`.zip`, and JSON automatically). Ensure every requested output file exists on disk before your final reply so no \
+repair turn is needed. When you are done, reply without calling a tool: a short summary of each deliverable, where it \
+is, and the key results.{mcp}"""
 
 
 def tool(name, description, required=None, **params):

@@ -42,6 +42,9 @@ PUBLIC_TASKS = (
     "steel-frame-opt",
     "datahall-mep-sizing",
     "geotech-mat-seismic",
+    "rc-beam-aci318",
+    "hvac-psychrometrics-ahu",
+    "retaining-wall-seismic-mo",
 )
 PIT_TARGETS = {
     "verify.py": "tests/test_verify_paths.py tests/test_verify_formats.py",

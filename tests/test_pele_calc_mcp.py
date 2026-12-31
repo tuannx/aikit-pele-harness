@@ -628,6 +628,9 @@ class PeleCalcMCPTests(unittest.TestCase):
         ("steel-frame-opt", "schedule.xlsx", False, 18),
         ("datahall-mep-sizing", "boq_hydraulics.xlsx", False, 17),
         ("geotech-mat-seismic", None, True, 15),
+        ("rc-beam-aci318", "rebar_schedule.xlsx", False, 19),
+        ("hvac-psychrometrics-ahu", "ahu_balance.xlsx", False, 21),
+        ("retaining-wall-seismic-mo", None, True, 19),
     ):
       mod = _load_grader(task_name)
       ref = mod.reference()
@@ -642,13 +645,35 @@ class PeleCalcMCPTests(unittest.TestCase):
         if xlsx_name:
           write_minimal_xlsx(os.path.join(out_dir, xlsx_name))
         if is_zip:
+          csv_name = "checks.csv" if task_name == "retaining-wall-seismic-mo" else "summary.csv"
           with zipfile.ZipFile(os.path.join(out_dir, "submission.zip"), "w") as zf:
             zf.writestr("results.json", json.dumps(ref))
             zf.writestr("report.md", rep_text)
-            zf.writestr("summary.csv", "metric,value\nFS_liquefaction,1.0\n")
+            zf.writestr(csv_name, "metric,value\ncheck,1.0\n")
         g_ok = mod.grade(wd)
         self.assertEqual(len(g_ok["checks"]), expected_checks, g_ok)
         self.assertEqual(g_ok["score"], 1.0, g_ok)
+
+  def test_aisc_column_batch_pipe_flow_and_psychrometrics(self):
+    col = pele_calc_mcp.eng_column_euler_buckling({
+        "elastic_modulus_GPa": 200.0, "second_moment_of_area_cm4": 6160.0,
+        "k_factor": 1.0, "length_m": 4.5, "area_cm2": 155.0, "fy_MPa": 345.0,
+    })
+    self.assertAlmostEqual(col["aisc_phi_Pn_kN"], 3315.215, places=1)
+    pipe_q = pele_calc_mcp.eng_mep_hydraulics_cooling({
+        "mode": "pipe", "diameter_m": 0.2027, "length_m": 158.496,
+        "volumetric_flow_m3_s": 0.054187, "roughness_m": 4.5e-5,
+    })
+    self.assertAlmostEqual(pipe_q["velocity_m_s"], 1.679, places=2)
+    self.assertGreater(pipe_q["pressure_gradient_Pa_per_m"], 100.0)
+    with self.assertRaises(ValueError):
+      pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "pipe", "diameter_m": 0.2, "length_m": 10.0})
+    psy = pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "psychrometrics", "temp_C": 35.0, "rh_pct": 65.0})
+    self.assertAlmostEqual(psy["p_ws_kPa"], 5.6225, places=3)
+    self.assertAlmostEqual(psy["humidity_ratio_kg_kg"], 0.023272, places=5)
+    self.assertAlmostEqual(psy["enthalpy_kJ_kg"], 94.928, places=2)
+    with self.assertRaises(ValueError):
+      pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "psychrometrics", "temp_C": 25.0, "rh_pct": 120.0})
 
 
 if __name__ == "__main__":

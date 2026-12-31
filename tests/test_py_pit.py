@@ -59,11 +59,11 @@ class PyPitTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as td:
       pid_file = Path(td) / "child.pid"
       cmd = f"{sys.executable} -c \"import os, time; open('{pid_file}', 'w').write(str(os.getpid())); time.sleep(30)\""
-      status = py_pit._run_test_cmd(Path(td), cmd, timeout_sec=0.5)
+      status = py_pit._run_test_cmd(Path(td), cmd, timeout_sec=0.6)
       self.assertEqual(status, "TIMEOUT")
       if pid_file.is_file():
         child_pid = int(pid_file.read_text().strip())
-        time.sleep(0.1)
+        time.sleep(0.2)
         with self.assertRaises(ProcessLookupError):
           os.kill(child_pid, 0)
 

@@ -357,10 +357,19 @@ def eng_column_euler_buckling(args):
     out["critical_stress_MPa"] = (p_cr_kN * 1e-3) / A_m2
     if args.get("fy_MPa") is not None:
       fy = _pos(args["fy_MPa"], "fy_MPa")
+      phi_c = _pos(args.get("phi_c", 0.90), "phi_c")
       p_y_kN = fy * 1e3 * A_m2
+      fe_mpa = (p_cr_kN * 1e-3) / A_m2
+      fcr_aisc = (
+          (0.658 ** (fy / fe_mpa)) * fy
+          if (fy / fe_mpa) <= 2.25
+          else 0.877 * fe_mpa
+      )
       out["yield_load_kN"] = p_y_kN
       out["governing_load_kN"] = min(p_cr_kN, p_y_kN)
       out["governing_mode"] = "elastic_buckling" if p_cr_kN <= p_y_kN else "yielding"
+      out["aisc_Fcr_MPa"] = fcr_aisc
+      out["aisc_phi_Pn_kN"] = phi_c * fcr_aisc * 1e3 * A_m2
   return out
 
 
@@ -689,7 +698,13 @@ def eng_mep_hydraulics_cooling(args):
     mu = _pos(args.get("viscosity_Pa_s", 1.002e-3), "viscosity_Pa_s")
     D = _pos(args["diameter_m"], "diameter_m")
     L = _nonneg(args["length_m"], "length_m")
-    vel = _nonneg(args["velocity_m_s"], "velocity_m_s")
+    if args.get("velocity_m_s") is not None:
+      vel = _nonneg(args["velocity_m_s"], "velocity_m_s")
+    elif args.get("volumetric_flow_m3_s") is not None:
+      q_m3s = _nonneg(args["volumetric_flow_m3_s"], "volumetric_flow_m3_s")
+      vel = q_m3s / (math.pi * D * D / 4.0)
+    else:
+      raise ValueError("mode=pipe needs velocity_m_s or volumetric_flow_m3_s")
     eps = _nonneg(args.get("roughness_m", 4.5e-5), "roughness_m")
     re_num = rho * vel * D / mu
     if re_num == 0.0:
@@ -703,13 +718,42 @@ def eng_mep_hydraulics_cooling(args):
       regime = "transitional" if re_num < 4000.0 else "turbulent"
     hf = f_d * (L / D) * (vel * vel) / (2.0 * 9.80665)
     dp_kpa = rho * 9.80665 * hf / 1000.0
+    grad_pa_m = f_d * (1.0 / D) * 0.5 * rho * vel * vel
     return {
         "mode": "pipe",
+        "velocity_m_s": vel,
         "reynolds_number": re_num,
         "regime": regime,
         "darcy_friction_factor": f_d,
+        "pressure_gradient_Pa_per_m": grad_pa_m,
         "head_loss_m": hf,
         "pressure_drop_kPa": dp_kpa,
+    }
+  if mode == "psychrometrics":
+    t_c = _fin(args["temp_C"], "temp_C")
+    rh_pct = _nonneg(args["rh_pct"], "rh_pct")
+    if rh_pct > 100.0:
+      raise ValueError("rh_pct must be in [0, 100]")
+    p_kpa = _pos(args.get("pressure_kPa", 101.325), "pressure_kPa")
+    # Magnus-Tetens saturation vapor pressure (kPa) for T >= 0 C.
+    p_ws = 0.61078 * math.exp((17.27 * t_c) / (t_c + 237.3))
+    p_w = (rh_pct / 100.0) * p_ws
+    if p_w >= p_kpa:
+      raise ValueError("vapor pressure must be < total pressure_kPa")
+    w_ratio = 0.621945 * p_w / (p_kpa - p_w)
+    h_kj_kg = 1.006 * t_c + w_ratio * (2501.0 + 1.86 * t_c)
+    v_spec = 0.287042 * (t_c + 273.15) * (1.0 + 1.607858 * w_ratio) / p_kpa
+    return {
+        "mode": "psychrometrics",
+        "temp_C": t_c,
+        "rh_pct": rh_pct,
+        "pressure_kPa": p_kpa,
+        "p_ws_kPa": p_ws,
+        "p_w_kPa": p_w,
+        "humidity_ratio_kg_kg": w_ratio,
+        "enthalpy_kJ_kg": h_kj_kg,
+        "specific_volume_m3_kg": v_spec,
+        "moist_air_density_kg_m3": (1.0 + w_ratio) / v_spec,
     }
   if mode == "fire_astm_e119":
     t0 = _fin(args.get("t0_C", 20.0), "t0_C")
@@ -726,7 +770,7 @@ def eng_mep_hydraulics_cooling(args):
         "temp_C": temp_c,
         "temp_F": temp_c * 9.0 / 5.0 + 32.0,
     }
-  raise ValueError(f"unsupported mode {mode!r}; expected cooling|pipe|fire_astm_e119")
+  raise ValueError(f"unsupported mode {mode!r}; expected cooling|pipe|psychrometrics|fire_astm_e119")
 
 
 RUL_SHIM_FORMULAS = {
@@ -935,7 +979,11 @@ TOOL_DEFS = [
     },
     {
         "name": "eng_column_euler_buckling",
-        "description": "Euler elastic buckling load P_cr, slenderness KL/r, and yield vs buckling governing mode.",
+        "description": (
+            "Euler elastic buckling load P_cr, slenderness KL/r, yield vs buckling mode, plus AISC "
+            "aisc_Fcr_MPa and aisc_phi_Pn_kN when area_cm2 & fy_MPa are given. Pass cases=[{...}, ...] "
+            "to evaluate an entire section catalog in ONE call."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -945,8 +993,9 @@ TOOL_DEFS = [
                 "length_m": {"type": "number"},
                 "area_cm2": {"type": "number"},
                 "fy_MPa": {"type": "number"},
+                "phi_c": {"type": "number", "description": "AISC compression phi factor, default 0.90."},
+                "cases": {"type": "array", "items": {"type": "object"}, "description": "Batch list of section cases to evaluate in ONE call."},
             },
-            "required": ["elastic_modulus_GPa", "second_moment_of_area_cm4", "length_m"],
         },
     },
     {
@@ -1071,20 +1120,21 @@ TOOL_DEFS = [
     {
         "name": "eng_mep_hydraulics_cooling",
         "description": (
-            "Unified MEP / fire calculator: pass mode plus ONLY that mode's args (one call, no guessing). "
-            "mode=cooling takes mass_flow_kg_s and delta_T_K, OR sensible_cooling_kW and "
-            "delta_T_K to solve for the mass flow (optional cp_kJ_kgK, density_kg_m3) -> "
-            "mass_flow_kg_s, sensible_cooling_kW, TR, volumetric flow in m3_s / L_s / cfm / gpm. "
-            "mode=pipe needs diameter_m, length_m, velocity_m_s (optional density_kg_m3, viscosity_Pa_s, "
-            "roughness_m) -> Reynolds, regime, Darcy f (Haaland), head_loss_m, pressure_drop_kPa. "
-            "mode=fire_astm_e119 needs time_hours OR time_minutes (optional t0_C) -> temp_C, temp_F."
+            "Unified MEP / psychrometrics / fire calculator: pass mode plus ONLY that mode's args, "
+            "or cases=[{...}, ...] to sweep an entire NPS pipe catalog or air-state table in ONE call. "
+            "mode=cooling takes mass_flow_kg_s and delta_T_K, OR sensible_cooling_kW and delta_T_K. "
+            "mode=pipe takes diameter_m, length_m, and velocity_m_s OR volumetric_flow_m3_s -> velocity_m_s, "
+            "Reynolds, Darcy f, pressure_gradient_Pa_per_m, head_loss_m, pressure_drop_kPa. "
+            "mode=psychrometrics takes temp_C, rh_pct (optional pressure_kPa=101.325) -> p_ws_kPa, p_w_kPa, "
+            "humidity_ratio_kg_kg, enthalpy_kJ_kg, specific_volume_m3_kg, moist_air_density_kg_m3. "
+            "mode=fire_astm_e119 takes time_hours OR time_minutes (optional t0_C) -> temp_C, temp_F."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["cooling", "pipe", "fire_astm_e119"],
+                    "enum": ["cooling", "pipe", "psychrometrics", "fire_astm_e119"],
                     "description": "Which sub-calculation to run; selects the required args below.",
                 },
                 "mass_flow_kg_s": {"type": "number", "description": "cooling: air/fluid mass flow rate."},
@@ -1095,13 +1145,17 @@ TOOL_DEFS = [
                 "diameter_m": {"type": "number", "description": "pipe: internal diameter."},
                 "length_m": {"type": "number", "description": "pipe: pipe length."},
                 "velocity_m_s": {"type": "number", "description": "pipe: mean velocity."},
+                "volumetric_flow_m3_s": {"type": "number", "description": "pipe: volumetric flow (alternative to velocity_m_s)."},
                 "viscosity_Pa_s": {"type": "number", "description": "pipe: dynamic viscosity, default 1.002e-3."},
                 "roughness_m": {"type": "number", "description": "pipe: absolute roughness, default 4.5e-5."},
+                "temp_C": {"type": "number", "description": "psychrometrics: dry-bulb temperature in C."},
+                "rh_pct": {"type": "number", "description": "psychrometrics: relative humidity in [0, 100]."},
+                "pressure_kPa": {"type": "number", "description": "psychrometrics: barometric pressure, default 101.325 kPa."},
                 "time_hours": {"type": "number", "description": "fire_astm_e119: exposure hours."},
                 "time_minutes": {"type": "number", "description": "fire_astm_e119: exposure minutes (instead of hours)."},
                 "t0_C": {"type": "number", "description": "fire_astm_e119: ambient start temperature, default 20 C."},
+                "cases": {"type": "array", "items": {"type": "object"}, "description": "Batch list of mode calls to evaluate in ONE tool call."},
             },
-            "required": ["mode"],
         },
     },
     {

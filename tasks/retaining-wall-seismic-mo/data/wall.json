@@ -1,0 +1,24 @@
+{
+  "project": "Cantilever Retaining Wall — Mononobe-Okabe Seismic K_AE, Stability & Bearing",
+  "wall": {
+    "total_height_H_m": 4.8,
+    "base_width_B_m": 3.4,
+    "base_thickness_tb_m": 0.55,
+    "toe_width_m": 0.85,
+    "stem_thickness_m": 0.45,
+    "gamma_concrete_kN_m3": 24.0
+  },
+  "backfill": {
+    "phi_deg": 34.0,
+    "gamma_kN_m3": 19.0
+  },
+  "seismic": {
+    "kh": 0.18,
+    "kv": 0.06
+  },
+  "criteria": {
+    "min_fs_sliding": 1.15,
+    "min_fs_overturning": 1.50,
+    "allowable_bearing_kPa": 220.0
+  }
+}

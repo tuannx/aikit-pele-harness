@@ -1,0 +1,14 @@
+{
+  "project": "AHU-01 Humid-Air Psychrometrics, Mixing, Dehumidification Coil & Fan Power",
+  "pressure_kPa": 101.325,
+  "supply_dry_air_mass_flow_kg_s": 14.5,
+  "outdoor_air_fraction": 0.30,
+  "outdoor_air": {"temp_C": 35.0, "rh_pct": 65.0},
+  "return_air": {"temp_C": 24.0, "rh_pct": 50.0},
+  "supply_air": {"temp_C": 13.0, "rh_pct": 90.0},
+  "fan": {
+    "total_pressure_Pa": 1150.0,
+    "fan_efficiency": 0.72,
+    "motor_efficiency": 0.93
+  }
+}

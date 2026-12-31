@@ -2,6 +2,7 @@
 # Copyright (c) 2026 AI Kit LLC
 """Offline tests for the Docker-free session and the beam-mini grader (no API key needed)."""
 import asyncio
+import importlib.util
 import json
 import os
 import sys
@@ -10,11 +11,20 @@ import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "tasks", "beam-mini"))
 
 import local_session  # noqa: E402
-import grader  # noqa: E402
 import verify  # noqa: E402
+
+
+def _load_beam_mini_grader():
+  path = os.path.join(ROOT, "tasks", "beam-mini", "grader.py")
+  spec = importlib.util.spec_from_file_location("beam_mini_grader", path)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+grader = _load_beam_mini_grader()
 
 
 class LocalSessionTests(unittest.TestCase):
