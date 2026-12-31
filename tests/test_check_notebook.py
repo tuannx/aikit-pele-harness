@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 AI Kit LLC
 """The notebook checker must catch the failures it exists for."""
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -44,6 +47,58 @@ class CheckNotebook(unittest.TestCase):
     def m(nb):
       nb["cells"][4]["source"] = ["def broken(:\n"]
     self.assertTrue(any("syntax" in e for e in self._run(m)))
+
+  def _main(self, nb=None):
+    """Run check_notebook.main() in a temp cwd; return (exit_code, stdout)."""
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+      os.makedirs(os.path.join(d, "notebooks"))
+      if nb is not None:
+        path = os.path.join(d, "notebooks", "colab_quickstart.ipynb")
+        with open(path, "w") as fh:
+          json.dump(nb, fh)
+      os.chdir(d)
+      buf = io.StringIO()
+      try:
+        with contextlib.redirect_stdout(buf):
+          rc = check_notebook.main()
+      finally:
+        os.chdir(cwd)
+    return rc, buf.getvalue()
+
+  def _clean_nb(self):
+    with open(os.path.join(ROOT, "notebooks", "colab_quickstart.ipynb")) as fh:
+      return json.load(fh)
+
+  def test_main_table(self):
+    clean = self._clean_nb()
+    dirty = self._clean_nb()
+    dirty["cells"][1]["outputs"] = [{"output_type": "stream", "name": "stdout", "text": ["x"]}]
+    cases = [
+        (None, 1, "no notebooks found", None),
+        (clean, 0, "ok   notebooks/colab_quickstart.ipynb", "FAIL"),
+        (dirty, 1, "FAIL notebooks/colab_quickstart.ipynb", "ok   "),
+    ]
+    for nb, want_rc, want_out, forbid in cases:
+      rc, out = self._main(nb)
+      self.assertEqual(rc, want_rc, out)
+      self.assertIn(want_out, out)
+      if forbid is not None:
+        self.assertNotIn(forbid, out)
+
+  def test_script_entrypoint(self):
+    """Running the file as a script must dispatch main() through sys.exit()."""
+    script = os.path.join(ROOT, "tools", "check_notebook.py")
+    with tempfile.TemporaryDirectory() as d:
+      os.makedirs(os.path.join(d, "notebooks"))
+      empty = subprocess.run([sys.executable, script], cwd=d, capture_output=True, text=True)
+      self.assertEqual(empty.returncode, 1, empty.stdout + empty.stderr)
+      self.assertIn("no notebooks found", empty.stdout)
+      with open(os.path.join(d, "notebooks", "colab_quickstart.ipynb"), "w") as fh:
+        json.dump(self._clean_nb(), fh)
+      ok = subprocess.run([sys.executable, script], cwd=d, capture_output=True, text=True)
+      self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+      self.assertIn("ok   notebooks/colab_quickstart.ipynb", ok.stdout)
 
   def test_notebook_pins_match_requirements(self):
     with open(os.path.join(ROOT, "requirements.txt")) as fh:
