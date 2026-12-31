@@ -487,6 +487,64 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(captured[0]["max_completion_tokens"], 8192)
     self.assertNotIn("reasoning_effort", captured[0])
 
+  def test_run_local_import_pins_repo_root_at_sys_path_front(self):
+    """Kills int_const 0->1 on run_local.py `sys.path.insert(0, HERE)`."""
+    import importlib.util
+    root = os.path.abspath(ROOT)
+    saved = list(sys.path)
+    try:
+      # Drop every entry that resolves to the repo root, then execute a fresh copy
+      # of the module from disk (no reload: the file is no longer on sys.path):
+      # its import-time sys.path.insert must put HERE at index 0, not 1.
+      sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != root]
+      self.assertNotIn(root, [os.path.abspath(p or os.getcwd()) for p in sys.path])
+      self.assertTrue(sys.path, "sys.path must never be empty")
+      spec = importlib.util.spec_from_file_location(
+          "run_local_path_probe", os.path.join(root, "run_local.py"))
+      mod = importlib.util.module_from_spec(spec)
+      spec.loader.exec_module(mod)
+      self.assertEqual(os.path.abspath(sys.path[0]), root)
+    finally:
+      sys.path[:] = saved
+
+  def test_parse_mcp_server_rejects_empty_name_and_command_and_splits_args(self):
+    """Kills boolop Or->And and negate_drop mutants in parse_mcp_server."""
+    # Empty NAME with a valid separator must raise the NAME=COMMAND message
+    # (kills Or->And on `not sep or not name.strip()` and the negate_drop on
+    # `not name.strip()`).
+    with self.assertRaisesRegex(ValueError, "expected NAME=COMMAND"):
+      run_local.parse_mcp_server("=python -m mod")
+    with self.assertRaisesRegex(ValueError, "expected NAME=COMMAND"):
+      run_local.parse_mcp_server("   =echo hi")
+    # A missing separator must hit the separator guard, not the later empty-parts
+    # guard (kills Or->And and the negate_drop on `not sep`).
+    with self.assertRaisesRegex(ValueError, "expected NAME=COMMAND"):
+      run_local.parse_mcp_server("no-separator-here")
+    # Valid spec: command is parts[0] and args are parts[1:] (kills int_const
+    # 0->1 and 1->0 on line 39) and a non-empty argv must not trip the empty-parts
+    # guard (kills negate_drop on `not parts`).
+    spec = run_local.parse_mcp_server("srv=python -m mod --flag")
+    self.assertEqual(
+        spec, {"name": "srv", "command": "python", "args": ["-m", "mod", "--flag"]})
+    # Whitespace-only command raises the empty-parts message (kills the other
+    # direction of the `not parts` negate_drop, which would IndexError instead).
+    with self.assertRaisesRegex(ValueError, "no command after '='"):
+      run_local.parse_mcp_server("srv=   ")
+
+  def test_mcp_servers_from_env_blank_and_shape_guards(self):
+    """Kills negate_drop mutants on the blank-raw guard in mcp_servers_from_env."""
+    self.assertEqual(run_local.mcp_servers_from_env(None), [])
+    self.assertEqual(run_local.mcp_servers_from_env(""), [])
+    # Whitespace-only raw must short-circuit to [] (kills dropping `not` on
+    # `not raw.strip()`, which would json.loads("   ") and raise).
+    self.assertEqual(run_local.mcp_servers_from_env("   \t "), [])
+    spec = {"name": "a", "command": "x", "args": ["--y"]}
+    self.assertEqual(run_local.mcp_servers_from_env(json.dumps([spec])), [spec])
+    with self.assertRaises(ValueError):
+      run_local.mcp_servers_from_env('{"name": "a"}')
+    with self.assertRaises(ValueError):
+      run_local.mcp_servers_from_env("[1, 2]")
+
   def test_serve_system_prompt_mandates_call_batching(self):
     """Pins the PELE call-efficiency guidance (parallel calls, batch args, no repeats)."""
     src = Path(os.path.join(ROOT, "serve.py")).read_text(encoding="utf-8")
