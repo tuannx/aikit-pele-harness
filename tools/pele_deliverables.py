@@ -17,6 +17,15 @@ import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+_XML_ATTR_ESCAPES = {'"': "&quot;"}
+_XML_ILLEGAL_ORDINALS = {i: None for i in range(32) if i not in (9, 10, 13)}
+
+
+def _xml_clean(text: str) -> str:
+  """Drops characters illegal in XML 1.0 so the workbook stays zero-error."""
+  return text.translate(_XML_ILLEGAL_ORDINALS)
+
+
 _CONTENT_TYPES = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -60,15 +69,18 @@ def _render_cell(ref: str, val) -> str:
     formula = str(val["f"]).lstrip("=")
     cached = val.get("v")
     if cached is None:
-      return f'<c r="{ref}"><f>{escape(formula)}</f></c>'
+      return f'<c r="{ref}"><f>{escape(_xml_clean(formula))}</f></c>'
     if isinstance(cached, bool):
-      return f'<c r="{ref}" t="b"><f>{escape(formula)}</f><v>{1 if cached else 0}</v></c>'
+      return f'<c r="{ref}" t="b"><f>{escape(_xml_clean(formula))}</f><v>{1 if cached else 0}</v></c>'
     if isinstance(cached, (int, float)):
       fv = float(cached)
       if not math.isfinite(fv):
         raise ValueError(f"non-finite cached formula value at {ref}: {cached!r}")
-      return f'<c r="{ref}"><f>{escape(formula)}</f><v>{fv}</v></c>'
-    return f'<c r="{ref}" t="str"><f>{escape(formula)}</f><v>{escape(str(cached))}</v></c>'
+      return f'<c r="{ref}"><f>{escape(_xml_clean(formula))}</f><v>{fv}</v></c>'
+    return (
+        f'<c r="{ref}" t="str"><f>{escape(_xml_clean(formula))}</f>'
+        f"<v>{escape(_xml_clean(str(cached)))}</v></c>"
+    )
   if isinstance(val, bool):
     return f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>'
   if isinstance(val, (int, float)):
@@ -77,9 +89,9 @@ def _render_cell(ref: str, val) -> str:
       raise ValueError(f"non-finite numeric cell value at {ref}: {val!r}")
     return f'<c r="{ref}"><v>{fv}</v></c>'
   if isinstance(val, str) and val.startswith("="):
-    return f'<c r="{ref}"><f>{escape(val[1:])}</f></c>'
+    return f'<c r="{ref}"><f>{escape(_xml_clean(val[1:]))}</f></c>'
   text = "" if val is None else str(val)
-  return f'<c r="{ref}" t="inlineStr"><is><t>{escape(text)}</t></is></c>'
+  return f'<c r="{ref}" t="inlineStr"><is><t>{escape(_xml_clean(text))}</t></is></c>'
 
 
 def _render_sheet_xml(rows: list[list]) -> str:
@@ -117,7 +129,9 @@ def write_xlsx(path: str | Path, sheets: dict[str, list[list]]) -> Path:
       overrides.append(
           f'<Override PartName="/{part}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
       )
-      wb_sheets.append(f'<sheet name="{escape(safe_name)}" sheetId="{idx}" r:id="rId{idx}"/>')
+      wb_sheets.append(
+          f'<sheet name="{escape(_xml_clean(safe_name), _XML_ATTR_ESCAPES)}" sheetId="{idx}" r:id="rId{idx}"/>'
+      )
       wb_rels.append(
           f'<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>'
       )
