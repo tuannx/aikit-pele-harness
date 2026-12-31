@@ -225,6 +225,50 @@ class PyPitTests(unittest.TestCase):
       with self.assertRaises(ValueError):
         pele_deliverables.write_xlsx(td_p / "empty.xlsx", {})
 
+  def test_pele_deliverables_nested_parents_zip_members_and_cli_required(self):
+    import contextlib
+    import io
+    import pele_deliverables  # noqa: E402
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      # parents=True: two missing directory levels must be created by every writer.
+      deep_x = td_p / "a" / "b" / "book.xlsx"
+      pele_deliverables.write_xlsx(deep_x, {"S": [["x"]]})
+      self.assertTrue(deep_x.is_file())
+      deep_j = td_p / "c" / "d" / "results.json"
+      pele_deliverables.write_json_checked(deep_j, {"a": 1})
+      self.assertTrue(deep_j.is_file())
+      deep_z = td_p / "e" / "f" / "out.zip"
+      pele_deliverables.write_zip_checked(deep_z, {"r.json": deep_j})
+      self.assertTrue(deep_z.is_file())
+      # Zip member validation: BOTH a missing file and an empty file raise ValueError.
+      empty = td_p / "empty.txt"
+      empty.write_text("", encoding="utf-8")
+      for bad in (td_p / "missing.txt", empty):
+        with self.assertRaises(ValueError):
+          pele_deliverables.write_zip_checked(td_p / "bad.zip", {"m": bad})
+      # CLI contract: subcommand, --spec and --out are all required (SystemExit <=> required).
+      for argv in (
+          [],
+          ["xlsx"],
+          ["xlsx", "--out", str(td_p / "o.xlsx")],
+          ["xlsx", "--spec", str(deep_j)],
+          ["zip"],
+          ["zip", "--out", str(td_p / "o.zip")],
+      ):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+          pele_deliverables.main(argv)
+      # Round-trip sanity: valid invocations exit 0 and write their outputs.
+      spec = td_p / "spec.json"
+      spec.write_text('{"S": [["x", 1]]}', encoding="utf-8")
+      out_x2 = td_p / "cli2.xlsx"
+      self.assertEqual(pele_deliverables.main(["xlsx", "--spec", str(spec), "--out", str(out_x2)]), 0)
+      self.assertTrue(out_x2.is_file())
+      out_z = td_p / "cli.zip"
+      self.assertEqual(pele_deliverables.main(["zip", "--out", str(out_z), str(deep_j)]), 0)
+      self.assertTrue(out_z.is_file())
+
   def test_module_import_pins_tools_dir_at_sys_path_index_zero(self):
     import subprocess
     tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
