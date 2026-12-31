@@ -218,6 +218,17 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(captured[0]["max_completion_tokens"], 8192)
     self.assertNotIn("reasoning_effort", captured[0])
 
+  def test_serve_system_prompt_mandates_call_batching(self):
+    """Pins the PELE call-efficiency guidance (parallel calls, batch args, no repeats)."""
+    src = Path(os.path.join(ROOT, "serve.py")).read_text(encoding="utf-8")
+    self.assertIn('SYSTEM = """', src)
+    system_block = src.split('SYSTEM = """', 1)[1].split('"""', 1)[0].lower()
+    self.assertIn("parallel", system_block)
+    self.assertIn("same turn", system_block)
+    self.assertIn("batch", system_block)
+    self.assertIn("identical arguments", system_block)
+    self.assertIn("{mcp}", system_block)
+
   def test_pele_improve_loop_keep_discard_and_prompt(self):
     import pele_improve_loop  # noqa: E402
     base = {"gate_ok": True, "py_pit_bps": 9000, "live_pele": {"mean_score": 1.0, "total_calls": 18}}
