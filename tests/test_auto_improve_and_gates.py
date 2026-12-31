@@ -1007,6 +1007,56 @@ class WorkflowAndGateTests(unittest.TestCase):
           mock.patch.object(auto_improve.shutil, "which", return_value=which_val):
         self.assertEqual(auto_improve._alien_harness_bin(), expected, name)
 
+    # _alien_pit_bin: env -> shutil.which -> HOME fallback (kills Or->And and Div->Mult).
+    base_pit_env = {k: v for k, v in os.environ.items() if k != "ALIEN_PIT_BIN"}
+    pit_rows = [
+        ("env wins", {"ALIEN_PIT_BIN": "/custom/alien-pit"}, None, "/custom/alien-pit"),
+        ("which second", {"ALIEN_PIT_BIN": ""}, "/usr/bin/alien-pit", "/usr/bin/alien-pit"),
+        ("home fallback", {"ALIEN_PIT_BIN": ""}, None,
+         str(auto_improve.HOME / ".local" / "bin" / "alien-pit")),
+    ]
+    for name, env, which_val, expected in pit_rows:
+      with self.subTest(pit=name), \
+          mock.patch.dict(os.environ, {**base_pit_env, **env}, clear=True), \
+          mock.patch.object(auto_improve.shutil, "which", return_value=which_val):
+        self.assertEqual(auto_improve._alien_pit_bin(), expected, name)
+
+    # _run_alien_harness_rpc: no-binary dict, non-executable binary, default trust flag off and
+    # payload framing (kills bool_const, Or->And on the exec check, and Add->Sub in the join).
+    with tempfile.TemporaryDirectory() as rpc_td:
+      missing = str(Path(rpc_td) / "no-such-alien-harness")
+      with mock.patch.object(auto_improve, "_alien_harness_bin", return_value=missing):
+        self.assertEqual(
+            auto_improve._run_alien_harness_rpc(["/graph"]),
+            {"available": False, "error": f"alien-harness not found at {missing}"})
+      not_exec = Path(rpc_td) / "alien-harness"
+      not_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+      os.chmod(not_exec, 0o644)
+      dead_proc = types.SimpleNamespace(returncode=126, stdout="")
+      with mock.patch.object(auto_improve, "_alien_harness_bin", return_value=str(not_exec)), \
+          mock.patch.object(auto_improve.proc_tree, "run", return_value=dead_proc):
+        self.assertFalse(auto_improve._run_alien_harness_rpc(["/graph"])["available"])
+      exe = Path(rpc_td) / "alien-harness-exe"
+      exe.write_text("#!/bin/sh\n", encoding="utf-8")
+      os.chmod(exe, 0o755)
+      fake_proc = types.SimpleNamespace(
+          returncode=0,
+          stdout=json.dumps({"type": "message_update",
+                             "assistantMessageEvent": {"type": "text_end", "content": "ok"}}) + "\n")
+      with mock.patch.object(auto_improve, "_alien_harness_bin", return_value=str(exe)), \
+          mock.patch.object(auto_improve.proc_tree, "run", return_value=fake_proc) as rpc_run:
+        res = auto_improve._run_alien_harness_rpc(["/graph"])
+        cmd = rpc_run.call_args[0][0]
+        self.assertNotIn("--trust-repo-hooks", cmd)
+        self.assertEqual(cmd[0], str(exe))
+        self.assertEqual(rpc_run.call_args[1]["input"],
+                         json.dumps({"type": "prompt", "message": "/graph"}) + "\n")
+        self.assertEqual(res, {"available": True, "binary": str(exe), "returncode": 0,
+                               "replies": {"/graph": "ok"}})
+        rpc_run.reset_mock()
+        auto_improve._run_alien_harness_rpc(["/graph"], trust_repo_hooks=True)
+        self.assertIn("--trust-repo-hooks", rpc_run.call_args[0][0])
+
     # check_verifier_taint: nested protected names, and the results/*.json conjunction.
     taint_rows = [
         (["nested/deep/AGENTS.md"], ["taint: edited protected file nested/deep/AGENTS.md"]),
