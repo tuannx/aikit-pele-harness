@@ -280,6 +280,20 @@ class _LateStderrProcess(_LoopbackProcess):
         return None if self._looks == 1 else self._pipe
 
 
+class _CountingStderrProcess(_LoopbackProcess):
+    """A child whose stderr accessor counts how often the drain looks at it."""
+
+    def __init__(self, chunks):
+        super().__init__()
+        self._pipe = _OneShotStderr(chunks)
+        self.looks = 0
+
+    @property
+    def stderr(self):
+        self.looks += 1
+        return self._pipe
+
+
 class _BlockedStderr:
     """A stderr pipe whose read never returns, keeping the drain task pending."""
 
@@ -388,6 +402,13 @@ class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
         server.proc = _LateStderrProcess([b"never a real tail\n", b""])
         await server._drain_stderr()
         self.assertEqual(server._stderr_tail, "")
+
+    async def test_stderr_drain_keeps_one_stream_for_the_whole_drain(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        server.proc = _CountingStderrProcess([b"first\n", b"second\n", b""])
+        await server._drain_stderr()
+        self.assertEqual(server.proc.looks, 1)
+        self.assertEqual(server._stderr_tail, "first\nsecond\n")
 
     async def test_early_exit_error_quotes_the_stderr_tail(self):
         server = self.stdio_server(session=SimpleNamespace(workdir=None))

@@ -423,9 +423,15 @@ class StdioMCPServer(taskbridge.MCPClient):
   async def _drain_stderr(self):
     """Keeps a short stderr tail so a failed server can explain itself."""
     try:
-      assert self.proc is not None and self.proc.stderr is not None
+      # The stderr pipe is read once and kept in a local: a child that has no
+      # pipe at this point is abandoned, and a child whose pipe disappears
+      # later cannot change the stream this task is draining.
+      proc = self.proc
+      pipe = proc.stderr if proc is not None else None
+      if pipe is None:
+        return
       while True:
-        chunk = await self.proc.stderr.read(4096)
+        chunk = await pipe.read(4096)
         if not chunk:
           break
         self._stderr_tail = (
