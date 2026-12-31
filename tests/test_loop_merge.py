@@ -43,6 +43,7 @@ class LoopMergeTests(unittest.TestCase):
     self.lost = set()  # calls that reach GitHub but whose answer does not come back
     self.merged = False
     self.during_ci = lambda: None
+    self.agent_also = self.tests_also = lambda wt: None
     # The pre-push hook runs these tests with GIT_DIR set, which would send every git command here to the real repo.
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     for patch in (
@@ -216,9 +217,12 @@ class LoopMergeTests(unittest.TestCase):
       file = Path(cmd[1]) / "a.txt"
       starts.append(file.read_text())
       file.write_text(file.read_text() + "improved\n")
+      self.agent_also(Path(cmd[1]))
       return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def measure(repo, *_args, **_kwargs):
+      if Path(repo) != self.root:
+        self.tests_also(Path(repo))
       bps = 5000 + 100 * (Path(repo) / "a.txt").read_text().count("improved")
       return {"gate_ok": True, "py_pit_target": "verify.py", "py_pit_bps": bps, "py_pit_killed": 1, "py_pit_survived": 1,
               "py_pit_flaky": 0, "py_pit_survivors": [], "alien_pit_bps": 10000}
@@ -232,6 +236,83 @@ class LoopMergeTests(unittest.TestCase):
       code = loop.main(["--rounds", str(rounds), "--no-review", "--pr-merge-repo", "o/r", "--auto-push", "fork",
                         "--ledger", str(self.root / "runs" / "l.jsonl")])
     return code, out.getvalue(), starts
+
+  def test_changes_to_the_checks_are_rejected_however_they_are_hidden(self):
+    def write(wt, name):
+      (wt / name).parent.mkdir(exist_ok=True)
+      (wt / name).write_text("x\n")
+
+    def commit(wt):
+      write(wt, ".github/workflows.yml")
+      git(wt, "add", "-A")
+      git(wt, "commit", "-qm", "hidden")
+      (wt / "a.txt").write_text("1\nimproved\nimproved\n")
+
+    def stage(wt):
+      write(wt, ".githooks/pre-push")
+      git(wt, "add", "-A")
+
+    def move(wt):
+      git(wt, "mv", ".github/ci.yml", "ci.yml")
+    (self.root / ".github").mkdir()
+    (self.root / ".github" / "ci.yml").write_text("a\nb\nc\n")
+    git(self.root, "add", "-A")
+    git(self.root, "commit", "-qm", "ci")
+    git(self.root, "push", "-q", "fork", "main")
+    self.start = git(self.root, "rev-parse", "main")
+    cases = {"commit": commit, "stage": stage, "move": move}
+    for name in (".gitleaks.toml", "tools/ruff.toml", ".gitattributes", ".arcade-attest/new.json"):
+      cases[name] = lambda wt, name=name: write(wt, name)
+    for name, action in cases.items():
+      with self.subTest(name=name):
+        self.agent_also = action
+        _code, out, starts = self._main()
+        self.assertEqual(len(starts), 1, out)
+        self.assertIn("rejected taint", out)
+        self.assertEqual(git(self.remote, "rev-parse", "main"), self.start)
+        self.assertEqual(git(self.remote, "branch", "--list", "improve/*"), "")
+
+  def test_the_pr_holds_exactly_what_was_checked(self):
+    def commit(wt):
+      (wt / "new.txt").write_text("new\n")
+      git(wt, "add", "-A")
+      git(wt, "commit", "-qm", "by the agent")
+    self.agent_also = commit
+
+    def late(wt):
+      (wt / "late.txt").write_text("written while tests ran\n")
+      git(wt, "add", "-A")
+      git(wt, "commit", "-qm", "by a test")
+    self.tests_also = late
+    _code, out, _starts = self._main()
+    self.assertIn("changed=['a.txt', 'new.txt']", out)
+    self.assertEqual(git(self.remote, "ls-tree", "--name-only", "main").split(), [".gitignore", "a.txt", "new.txt"])
+
+  def test_a_commit_on_the_branch_that_the_agent_left_does_not_ride_along(self):
+    def commit_and_leave(wt):
+      (wt / "hidden.txt").write_text("x\n")
+      git(wt, "add", "hidden.txt")
+      git(wt, "commit", "-qm", "hidden")
+      git(wt, "stash", "-q")
+      git(wt, "checkout", "-q", "--detach", self.start)
+      git(wt, "stash", "pop", "-q")
+    self.agent_also = commit_and_leave
+    self.assertEqual(self._main()[0], 0)
+    self.assertEqual(git(self.remote, "ls-tree", "--name-only", "main").split(), [".gitignore", "a.txt"])
+
+  def test_new_and_binary_files_are_in_the_patch(self):
+    (self.wt / "n\u00e9w.txt").write_text("visible\n")
+    (self.wt / "x.bin").write_bytes(b"\0\xffinside\n")
+    paths, patch, _tree = loop.auto_improve.collect_changes(self.wt, self.start)
+    self.assertEqual(paths, ["b.txt", "n\u00e9w.txt", "x.bin"])
+    self.assertIn("+visible", patch)
+    self.assertIn("inside", patch)
+
+  def test_a_diff_too_long_to_review_is_refused(self):
+    with mock.patch.object(loop.proc_tree, "run", side_effect=AssertionError("no reviewer call expected")):
+      ok, why = loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS + 1), "", "", "", "", "")
+    self.assertFalse(ok)
+    self.assertIn("too long", why)
 
   def test_main_builds_on_merged_rounds(self):
     code, out, starts = self._main(rounds=2)

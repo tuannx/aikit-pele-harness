@@ -61,14 +61,36 @@ def kill_switch_active() -> tuple[bool, str]:
   return False, ""
 
 
+# What decides whether a change passes: the agents that write changes must not edit it.
+CHECK_CONFIG_DIRS = (".github/", ".githooks/", ".arcade-attest/")
+CHECK_CONFIG_NAMES = ("ruff.toml", ".ruff.toml", "pyproject.toml", ".gitleaks.toml", ".gitleaksignore", ".gitattributes")
+
+
+def collect_changes(wt_dir: Path, base: str) -> tuple[list[str], str, str]:
+  """Takes a snapshot of the worktree. Returns (changed paths, patch, tree id) compared with commit `base`.
+
+  Covers new files, and whatever the agent staged or committed itself. Commit the tree, not the
+  worktree: anything that changes after this call, for example while tests run, has not been checked.
+  """
+  def git(*args: str) -> str:
+    cmd = ["git", "-C", str(wt_dir), *args]
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True).stdout
+
+  git("add", "-A")
+  tree = git("write-tree").strip()
+  # No renames: the old path must be listed too. --text: nothing may hide as "Binary files differ".
+  diff = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--text")
+  return [p for p in git(*diff, "--name-only", "-z", base, tree).split("\0") if p], git(*diff, base, tree), tree
+
+
 def check_verifier_taint(changed_paths: list[str], diff_text: str = "") -> list[str]:
   """Mirrors herdr-jev verifier-taint guardrail: blocks test/verifier weakening."""
   taints = []
   for p in changed_paths:
     if p == "taskbridge.py":
       taints.append("taint: modified upstream sponsor file taskbridge.py")
-    if p == ".arcade-attest/decision-record.json":
-      taints.append("taint: edited .arcade-attest/decision-record.json")
+    if p.startswith(CHECK_CONFIG_DIRS) or p.rsplit("/", 1)[-1] in CHECK_CONFIG_NAMES:
+      taints.append(f"taint: edited {p}, which configures the checks")
     if p.startswith("results/") and p.endswith(".json"):
       taints.append(f"taint: modified published competition evidence {p} without measured run")
   if diff_text:
@@ -535,6 +557,9 @@ def run_live_worktree_round(
   )
   if add.returncode != 0:
     return {"status": "ERROR", "reason": add.stderr.strip()[:300]}
+  base = subprocess.run(
+      ["git", "-C", str(ROOT), "rev-parse", branch], capture_output=True, text=True, check=True,
+  ).stdout.strip()
   try:
     ah = _alien_harness_bin()
     prompt = (
@@ -552,9 +577,7 @@ def run_live_worktree_round(
           input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
           timeout=600,
       )
-    diff = subprocess.run(["git", "-C", str(wt_dir), "diff", "--name-only"], capture_output=True, text=True)
-    changed = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
-    diff_patch = subprocess.run(["git", "-C", str(wt_dir), "diff"], capture_output=True, text=True).stdout
+    changed, diff_patch, _tree = collect_changes(wt_dir, base)
     taints = check_verifier_taint(changed, diff_patch)
     if taints:
       return {"status": "REJECTED_TAINT", "branch": branch, "taints": taints}
