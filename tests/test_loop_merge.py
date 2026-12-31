@@ -87,7 +87,8 @@ class LoopMergeTests(unittest.TestCase):
       status = self.merge_answers.pop(0) if len(self.merge_answers) > 1 else self.merge_answers[0]
       if status == 200:
         self.merged = True
-        git(self.remote, "update-ref", "refs/heads/main", payload["sha"])
+        squash = git(self.remote, "commit-tree", payload["sha"] + "^{tree}", "-p", "main", "-m", payload["commit_title"])
+        git(self.remote, "update-ref", "refs/heads/main", squash)
       return status, {"message": "rule"}
     return 200, pr
 
@@ -102,6 +103,10 @@ class LoopMergeTests(unittest.TestCase):
     self.assertEqual(git(self.root, "rev-parse", "improve/x"), self.sha)
     self.assertFalse(self.wt.exists())
 
+  def _assert_local_main_updated(self):
+    self.assertEqual(git(self.root, "rev-parse", "main"), git(self.remote, "rev-parse", "main"))
+    self.assertEqual(git(self.root, "show", "main:b.txt"), "2")
+
   def _assert_closed(self):
     self.assertIn(("PATCH", "/repos/o/r/pulls/7", {"state": "closed"}), self.calls)
 
@@ -113,7 +118,7 @@ class LoopMergeTests(unittest.TestCase):
     self.assertEqual(sum("/check-runs" in c[1] for c in self.calls), 6)
     self.assertEqual({c[1].split("/")[-2] for c in self.calls if "/check-runs" in c[1]}, {self.sha})
     self.assertEqual([c[2]["sha"] for c in self.calls if c[1].endswith("/merge")], [self.sha])
-    self.assertEqual(git(self.root, "rev-parse", "main"), self.sha)
+    self._assert_local_main_updated()
     self.assertFalse(self.wt.exists())
 
   def test_red_ci_never_reaches_main(self):
@@ -149,7 +154,7 @@ class LoopMergeTests(unittest.TestCase):
     self.during_ci = lambda: (self.root / "a.txt").write_text("edited\n")
     self.assertTrue(self._run()[0])
     self.assertEqual((self.root / "a.txt").read_text(), "edited\n")
-    self.assertEqual(git(self.root, "rev-parse", "main"), self.sha)
+    self._assert_local_main_updated()
 
   def test_a_commit_made_while_ci_runs_is_kept(self):
     def commit():
@@ -161,7 +166,7 @@ class LoopMergeTests(unittest.TestCase):
     self.assertTrue(merged)
     self.assertIn("local main not updated", note)
     self.assertEqual(git(self.root, "log", "-1", "--format=%s"), "mine")
-    self.assertEqual(git(self.root, "rev-parse", "fork/main"), self.sha)
+    self.assertEqual(git(self.root, "rev-parse", "fork/main"), git(self.remote, "rev-parse", "main"))
 
   def test_short_merge_refusal_is_retried(self):
     self.merge_answers = [405, 502, 200]
@@ -264,6 +269,37 @@ class LoopMergeTests(unittest.TestCase):
     self.assertEqual(code, 0, out)
     self.assertEqual(git(self.remote, "show", "main:b.txt"), "2")
     self.assertEqual(git(self.root, "rev-parse", "main"), git(self.remote, "rev-parse", "main"))
+
+  def test_main_stops_when_someone_else_changes_main(self):
+    def push_once():
+      if not self.merged:
+        git(self.wt, "push", "-q", "fork", "HEAD:main")
+    for name, polls in {"round merged": GREEN, "round not merged": {"Lint (ruff)": "failure"}}.items():
+      with self.subTest(name=name):
+        git(self.remote, "update-ref", "refs/heads/main", self.start)
+        git(self.root, "reset", "-q", "--hard", self.start)
+        self.polls, self.merged, self.during_ci = [polls], False, push_once
+        code, out, starts = self._main(rounds=2)
+        self.assertEqual((code, len(starts)), (0, 1), out)
+        self.assertIn("someone else changed fork/main", out)
+
+  def test_a_pr_that_was_merged_after_all_is_not_closed(self):
+    self.lost = {("PUT", "merge")}
+    answers = iter([{}] * loop.MERGE_TRIES)  # GitHub cannot be reached during the merge, but can be afterwards
+    real = self._api
+
+    def api(method, path, token, payload=None):
+      status, data = real(method, path, token, payload)
+      return (0, {}) if method == "GET" and path.endswith("/pulls/7") and next(answers, None) is not None else (status, data)
+    with mock.patch.object(loop, "_github_api_json", api):
+      self.assertTrue(self._run()[0])
+    self.assertFalse([c for c in self.calls if c[0] == "PATCH" or c[1].endswith("/comments")])
+
+  def test_main_stops_early_without_a_login(self):
+    with mock.patch.object(loop, "_github_token", lambda: ""):
+      code, out, starts = self._main()
+    self.assertEqual((code, starts), (1, []))
+    self.assertIn("no GitHub login", out)
 
   def test_main_stops_when_the_remote_is_unreachable(self):
     git(self.root, "remote", "set-url", "fork", "/nonexistent")

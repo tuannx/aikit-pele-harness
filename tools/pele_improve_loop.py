@@ -169,7 +169,10 @@ def _github_api_json(method: str, path: str, token: str, payload: dict | None = 
       body = resp.read().decode("utf-8", errors="replace")
       return resp.status, (json.loads(body) if body.strip() else {})
   except urllib.error.HTTPError as exc:
-    body = exc.read().decode("utf-8", errors="replace")
+    try:
+      body = exc.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException):
+      body = ""
     try:
       return exc.code, json.loads(body)
     except ValueError:
@@ -204,7 +207,10 @@ def _github_token() -> str:
   token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
   gh_bin = os.environ.get("GH_BIN") or shutil.which("gh")
   if not token and gh_bin:
-    token = subprocess.run([gh_bin, "auth", "token"], capture_output=True, text=True, timeout=30).stdout.strip()
+    try:
+      token = subprocess.run([gh_bin, "auth", "token"], capture_output=True, text=True, timeout=30).stdout.strip()
+    except subprocess.TimeoutExpired:
+      pass
   return token
 
 
@@ -268,7 +274,7 @@ def _sync_local_main(remote: str) -> str:
     return "another branch is checked out"
   ff = _git("merge", "--ff-only", f"{remote}/main")
   if ff.returncode != 0:
-    return ff.stderr.strip()[:120]
+    return ff.stderr.strip()[-120:]
   if _git("rev-parse", "HEAD").stdout != _git("rev-parse", f"{remote}/main").stdout:
     return f"main has commits that are not on {remote}"
   return ""
@@ -307,6 +313,8 @@ def _pr_and_merge_to_main(
     try:
       problem = _wait_for_ci(repo_slug, sha, token) or _merge_pr(pull, f"{title} (#{number})", sha, token)
     finally:
+      if problem and _github_api_json("GET", pull, token)[1].get("merged"):
+        problem = ""  # it was merged after all: the answer was lost, or a signal came right after it
       if problem:
         # Close it, or an outage would leave a new open PR behind every round.
         _github_api_json("POST", f"/repos/{repo_slug}/issues/{number}/comments", token, {"body": f"Closed by the loop: {problem}"})
@@ -554,7 +562,11 @@ def main(argv=None):
     if not problem and _git("status", "--porcelain", "--untracked-files=no").stdout.strip():
       problem = "there are uncommitted changes"
     if problem:
-      print(f"[pele-loop] STOPPED before spending anything: {ROOT} is not a clean copy of {remote}/main: {problem}", file=sys.stderr)
+      problem = f"{ROOT} is not a clean copy of {remote}/main: {problem}"
+    elif not _github_token():
+      problem = "no GitHub login for pull requests"
+    if problem:
+      print(f"[pele-loop] STOPPED before spending anything: {problem}", file=sys.stderr)
       return 1
 
   rounds = min(max(1, args.rounds), auto_improve.MAX_EMPIRICAL_ROUNDS)
@@ -624,6 +636,8 @@ def main(argv=None):
   failed_notes = []
   kept_branches = []
   current_ref = f"{remote}/main" if args.pr_merge_repo else "HEAD"
+  measured = _git("rev-parse", current_ref).stdout  # the commit that `baseline` describes
+  merged = False
 
   for r_idx in range(1, rounds + 1):
     killed, why = auto_improve.kill_switch_active()
@@ -639,6 +653,11 @@ def main(argv=None):
       if fetch.returncode != 0:
         print(f"[pele-loop] STOPPED before round {r_idx}: fetch failed: {fetch.stderr.strip()[-120:]}", file=sys.stderr)
         break
+      # The squash commit of the last round sits directly on the commit measured before it.
+      if _git("rev-parse", f"{current_ref}^" if merged else current_ref).stdout != measured:
+        print(f"[pele-loop] STOPPED before round {r_idx}: someone else changed {current_ref}, the baseline is out of date")
+        break
+      measured = _git("rev-parse", current_ref).stdout
 
     role = ROLES[(r_idx - 1) % len(ROLES)]
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
