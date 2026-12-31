@@ -553,7 +553,6 @@ def eng_footing_settlement(args):
 
 def eng_shoring_rankine(args):
   H = _pos(args["height_m"], "height_m")
-  gamma = _pos(args["unit_weight_kN_m3"], "unit_weight_kN_m3")
   phi_deg = _nonneg(args["friction_angle_deg"], "friction_angle_deg")
   if phi_deg >= 60.0:
     raise ValueError("friction_angle_deg must be in [0, 60)")
@@ -563,6 +562,73 @@ def eng_shoring_rankine(args):
   s = math.sin(phi)
   ka = (1.0 - s) / (1.0 + s)
   kp = (1.0 + s) / (1.0 - s)
+  zw_raw = args.get("gwt_depth_zw_m")
+  if zw_raw is not None:
+    # Layered groundwater mode: one call returns the moist/submerged active
+    # thrusts, hydrostatic water thrust, driving force, dredge-line overturning
+    # moment, submerged passive thrust and the sliding/moment checks, so the
+    # model does not need a second (hand-rolled) calculation turn.
+    if c > 0.0:
+      raise ValueError(
+          "gwt_depth_zw_m layered mode supports cohesionless soil; set cohesion_kPa=0"
+      )
+    zw = _nonneg(zw_raw, "gwt_depth_zw_m")
+    if zw > H:
+      raise ValueError("gwt_depth_zw_m must be <= height_m")
+    raw_moist = args.get("gamma_moist_kN_m3", args.get("unit_weight_kN_m3"))
+    if raw_moist is None:
+      raise ValueError(
+          "gwt_depth_zw_m needs gamma_moist_kN_m3 (or unit_weight_kN_m3), "
+          "gamma_sat_kN_m3 and optionally gamma_water_kN_m3"
+      )
+    gamma_moist = _pos(raw_moist, "gamma_moist_kN_m3")
+    gamma_sat = _pos(args["gamma_sat_kN_m3"], "gamma_sat_kN_m3")
+    gamma_w = _pos(args.get("gamma_water_kN_m3", 9.81), "gamma_water_kN_m3")
+    g_eff = gamma_sat - gamma_w
+    if g_eff <= 0.0:
+      raise ValueError("gamma_sat_kN_m3 must be > gamma_water_kN_m3")
+    h2 = H - zw
+    pa_above = 0.5 * ka * gamma_moist * zw * zw
+    pa_rect = ka * gamma_moist * zw * h2
+    pa_tri = 0.5 * ka * g_eff * h2 * h2
+    pa_below = pa_rect + pa_tri
+    pa_sur = ka * q_sur * H
+    pw_hydro = 0.5 * gamma_w * h2 * h2
+    p_drive = pa_above + pa_below + pa_sur + pw_hydro
+    m_dredge = (
+        pa_above * (h2 + zw / 3.0)
+        + pa_rect * (h2 / 2.0)
+        + pa_tri * (h2 / 3.0)
+        + pa_sur * (H / 2.0)
+        + pw_hydro * (h2 / 3.0)
+    )
+    out = {
+        "Ka": ka,
+        "Kp": kp,
+        "gamma_eff_kN_m3": g_eff,
+        "Pa_above_gwt_kN_per_m": pa_above,
+        "Pa_below_gwt_kN_per_m": pa_below,
+        "Pa_surcharge_kN_per_m": pa_sur,
+        "Pw_hydrostatic_kN_per_m": pw_hydro,
+        "total_driving_force_kN_per_m": p_drive,
+        "dredge_overturning_moment_kNm_per_m": m_dredge,
+    }
+    if args.get("embedment_depth_D_m") is not None:
+      D = _pos(args["embedment_depth_D_m"], "embedment_depth_D_m")
+      pp = 0.5 * kp * g_eff * D * D
+      fs = pp / p_drive if p_drive > 0.0 else 0.0
+      min_fs = _pos(args.get("min_fs_sliding", 1.5), "min_fs_sliding")
+      out["passive_thrust_kN_per_m"] = pp
+      out["fs_sliding"] = fs
+      out["sliding_ok"] = fs >= min_fs
+      if args.get("allowable_dredge_moment_kNm_per_m") is not None:
+        allow_m = _pos(
+            args["allowable_dredge_moment_kNm_per_m"],
+            "allowable_dredge_moment_kNm_per_m",
+        )
+        out["wall_moment_ok"] = m_dredge <= allow_m
+    return out
+  gamma = _pos(args["unit_weight_kN_m3"], "unit_weight_kN_m3")
   sqrt_ka = math.sqrt(ka)
   zc = (2.0 * c / (gamma * sqrt_ka)) if c > 0.0 else 0.0
   pa_soil = 0.5 * gamma * H * H * ka
@@ -972,17 +1038,34 @@ TOOL_DEFS = [
     },
     {
         "name": "eng_shoring_rankine",
-        "description": "Rankine active/passive coefficients Ka/Kp, tension crack depth, active thrust, and toe overturning moment.",
+        "description": (
+            "Rankine shoring wall calculator. Dry wall: pass height_m, unit_weight_kN_m3, "
+            "friction_angle_deg (optional cohesion_kPa, surcharge_kPa) -> Ka/Kp, tension_crack_depth_m, "
+            "active thrusts and toe overturning moment. Groundwater wall: also pass gwt_depth_zw_m, "
+            "gamma_moist_kN_m3 (or unit_weight_kN_m3), gamma_sat_kN_m3, optional gamma_water_kN_m3 "
+            "(default 9.81), embedment_depth_D_m, min_fs_sliding (default 1.5) and "
+            "allowable_dredge_moment_kNm_per_m -> Ka, Kp, gamma_eff_kN_m3, Pa_above_gwt_kN_per_m, "
+            "Pa_below_gwt_kN_per_m, Pa_surcharge_kN_per_m, Pw_hydrostatic_kN_per_m, "
+            "total_driving_force_kN_per_m, dredge_overturning_moment_kNm_per_m, "
+            "passive_thrust_kN_per_m, fs_sliding, sliding_ok, wall_moment_ok in ONE call."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "height_m": {"type": "number"},
-                "unit_weight_kN_m3": {"type": "number"},
+                "height_m": {"type": "number", "description": "Retained height H above the dredge line."},
+                "unit_weight_kN_m3": {"type": "number", "description": "Moist/bulk unit weight above the water table (dry wall)."},
                 "friction_angle_deg": {"type": "number"},
-                "cohesion_kPa": {"type": "number"},
-                "surcharge_kPa": {"type": "number"},
+                "cohesion_kPa": {"type": "number", "description": "Dry wall only; groundwater mode is cohesionless."},
+                "surcharge_kPa": {"type": "number", "description": "Uniform surface surcharge (key surcharge_q_kPa maps here)."},
+                "gwt_depth_zw_m": {"type": "number", "description": "Depth to groundwater table from the wall top; switches on the layered GWT mode."},
+                "gamma_moist_kN_m3": {"type": "number", "description": "GWT mode: moist unit weight above the water table (alias of unit_weight_kN_m3)."},
+                "gamma_sat_kN_m3": {"type": "number", "description": "GWT mode: saturated unit weight below the water table."},
+                "gamma_water_kN_m3": {"type": "number", "description": "GWT mode: water unit weight, default 9.81."},
+                "embedment_depth_D_m": {"type": "number", "description": "Embedment depth D for submerged passive thrust and fs_sliding."},
+                "min_fs_sliding": {"type": "number", "description": "Required sliding FS, default 1.5."},
+                "allowable_dredge_moment_kNm_per_m": {"type": "number", "description": "Allowable dredge-line overturning moment for wall_moment_ok."},
             },
-            "required": ["height_m", "unit_weight_kN_m3", "friction_angle_deg"],
+            "required": ["height_m", "friction_angle_deg"],
         },
     },
     {

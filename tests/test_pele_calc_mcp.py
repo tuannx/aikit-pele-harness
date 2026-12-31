@@ -263,6 +263,72 @@ class PeleCalcMCPTests(unittest.TestCase):
     fire = pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "fire_astm_e119", "time_hours": 1.0})
     self.assertAlmostEqual(fire["temp_C"], 923.556755, places=3)
 
+  def test_shoring_gwt_mode_matches_shoring_mini_reference_in_one_call(self):
+    # One tool call with the task's JSON fields must return every shoring-mini
+    # result key (layered groundwater active thrust, hydrostatic thrust, passive
+    # resistance and stability checks), removing the extra fallback script turn.
+    d = json.load(open(os.path.join(ROOT, "tasks", "shoring-mini", "data", "shoring.json")))
+    ref = _load_grader("shoring-mini").reference()
+    res = pele_calc_mcp.eng_shoring_rankine({
+        "height_m": d["excavation_depth_H_m"],
+        "gwt_depth_zw_m": d["gwt_depth_zw_m"],
+        "embedment_depth_D_m": d["embedment_depth_D_m"],
+        "friction_angle_deg": d["soil"]["friction_angle_deg"],
+        "cohesion_kPa": d["soil"]["cohesion_kPa"],
+        "gamma_moist_kN_m3": d["soil"]["gamma_moist_kN_m3"],
+        "gamma_sat_kN_m3": d["soil"]["gamma_sat_kN_m3"],
+        "gamma_water_kN_m3": d["soil"]["gamma_water_kN_m3"],
+        "surcharge_kPa": d["surcharge_q_kPa"],
+        "min_fs_sliding": d["criteria"]["min_fs_sliding"],
+        "allowable_dredge_moment_kNm_per_m": d["criteria"]["allowable_dredge_moment_kNm_per_m"],
+    })
+    for key, expected in ref.items():
+      if isinstance(expected, bool):
+        self.assertIs(res[key], expected, key)
+      else:
+        self.assertAlmostEqual(res[key], expected, places=6, msg=key)
+    # The unit_weight_kN_m3 alias for the moist weight gives identical numbers.
+    alias = pele_calc_mcp.eng_shoring_rankine({
+        "height_m": d["excavation_depth_H_m"],
+        "gwt_depth_zw_m": d["gwt_depth_zw_m"],
+        "embedment_depth_D_m": d["embedment_depth_D_m"],
+        "friction_angle_deg": d["soil"]["friction_angle_deg"],
+        "unit_weight_kN_m3": d["soil"]["gamma_moist_kN_m3"],
+        "gamma_sat_kN_m3": d["soil"]["gamma_sat_kN_m3"],
+        "gamma_water_kN_m3": d["soil"]["gamma_water_kN_m3"],
+        "surcharge_kPa": d["surcharge_q_kPa"],
+        "min_fs_sliding": d["criteria"]["min_fs_sliding"],
+        "allowable_dredge_moment_kNm_per_m": d["criteria"]["allowable_dredge_moment_kNm_per_m"],
+    })
+    self.assertAlmostEqual(alias["dredge_overturning_moment_kNm_per_m"],
+                           res["dredge_overturning_moment_kNm_per_m"], places=9)
+    self.assertAlmostEqual(alias["fs_sliding"], res["fs_sliding"], places=9)
+    # Without embedment/passive args the layered thrust results still come back.
+    layered_only = pele_calc_mcp.eng_shoring_rankine({
+        "height_m": 5.4, "gwt_depth_zw_m": 2.4, "friction_angle_deg": 32.0,
+        "gamma_moist_kN_m3": 18.5, "gamma_sat_kN_m3": 20.5, "surcharge_kPa": 15.0,
+    })
+    self.assertAlmostEqual(layered_only["total_driving_force_kN_per_m"],
+                           res["total_driving_force_kN_per_m"], places=9)
+    self.assertNotIn("fs_sliding", layered_only)
+    self.assertNotIn("wall_moment_ok", layered_only)
+    # Actionable errors for the layered mode's invalid inputs.
+    base_gwt = {
+        "height_m": 5.4, "gwt_depth_zw_m": 2.4, "friction_angle_deg": 32.0,
+        "gamma_moist_kN_m3": 18.5, "gamma_sat_kN_m3": 20.5,
+    }
+    with self.assertRaisesRegex(ValueError, "cohesionless"):
+      pele_calc_mcp.eng_shoring_rankine(dict(base_gwt, cohesion_kPa=5.0))
+    with self.assertRaisesRegex(ValueError, "<= height_m"):
+      pele_calc_mcp.eng_shoring_rankine(dict(base_gwt, gwt_depth_zw_m=6.0))
+    with self.assertRaisesRegex(ValueError, "gamma_moist_kN_m3"):
+      pele_calc_mcp.eng_shoring_rankine({
+          "height_m": 5.4, "gwt_depth_zw_m": 2.4, "friction_angle_deg": 32.0,
+          "gamma_sat_kN_m3": 20.5,
+      })
+    with self.assertRaisesRegex(ValueError, "gamma_sat_kN_m3 must be > gamma_water"):
+      pele_calc_mcp.eng_shoring_rankine(dict(base_gwt, gamma_sat_kN_m3=9.0))
+
   def test_cooling_reverse_solves_mass_flow_from_load(self):
     # A task states the load and the temperature difference, not the flow:
     # the same single call must return the flow instead of leaving the model
