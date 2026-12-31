@@ -990,6 +990,67 @@ class WorkflowAndGateTests(unittest.TestCase):
       pele_improve_loop._save_pit_cache({"verify.py": fp2}, cpath)
       self.assertEqual(pele_improve_loop._load_pit_cache(cpath).get("verify.py"), fp2)
 
+  def test_auto_improve_survivor_kill_table(self):
+    """Table-driven killers for surviving auto_improve mutants: harness-bin lookup, taint guards,
+    git error prefix and nested-repository refusal."""
+    # _alien_harness_bin: env -> shutil.which -> HOME fallback (kills Or->And and Div->Mult).
+    base_env = {k: v for k, v in os.environ.items() if k != "ALIEN_HARNESS_BIN"}
+    harness_rows = [
+        ("env wins", {"ALIEN_HARNESS_BIN": "/custom/alien-harness"}, None, "/custom/alien-harness"),
+        ("which second", {"ALIEN_HARNESS_BIN": ""}, "/usr/bin/alien-harness", "/usr/bin/alien-harness"),
+        ("home fallback", {"ALIEN_HARNESS_BIN": ""}, None,
+         str(auto_improve.HOME / ".local" / "bin" / "alien-harness")),
+    ]
+    for name, env, which_val, expected in harness_rows:
+      with self.subTest(bin=name), \
+          mock.patch.dict(os.environ, {**base_env, **env}, clear=True), \
+          mock.patch.object(auto_improve.shutil, "which", return_value=which_val):
+        self.assertEqual(auto_improve._alien_harness_bin(), expected, name)
+
+    # check_verifier_taint: nested protected names, and the results/*.json conjunction.
+    taint_rows = [
+        (["nested/deep/AGENTS.md"], ["taint: edited protected file nested/deep/AGENTS.md"]),
+        (["sub/ruff.toml"], ["taint: edited protected file sub/ruff.toml"]),
+        (["results/notes.txt"], []),
+        (["docs/data.json"], []),
+        (["results/dev-scores.json"],
+         ["taint: modified published competition evidence results/dev-scores.json without measured run"]),
+    ]
+    for paths, expected in taint_rows:
+      with self.subTest(taint=paths):
+        self.assertEqual(auto_improve.check_verifier_taint(paths), expected)
+
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PELE_IMPROVE_KILL"))}
+    git_env = {
+        **clean, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+
+    def git_run(cwd, *args):
+      return subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True, check=True).stdout.strip()
+
+    with tempfile.TemporaryDirectory() as tmp:
+      repo = Path(tmp) / "repo"
+      repo.mkdir()
+      git_run(repo, "init", "-q", "-b", "main")
+      (repo / "a.txt").write_text("1\n")
+      git_run(repo, "add", "-A")
+      git_run(repo, "commit", "-qm", "base")
+      base = git_run(repo, "rev-parse", "HEAD")
+      # A failing git call names the failing subcommand (kills int_const args[0] 0->1).
+      with self.assertRaisesRegex(RuntimeError, r"^git read-tree: "):
+        auto_improve.collect_changes(repo, repo, "0" * 40)
+      # An embedded git repository cannot be reviewed (kills int_const split(" ")[1] 1->0).
+      nested = repo / "nested"
+      nested.mkdir()
+      git_run(nested, "init", "-q", "-b", "main")
+      (nested / "n.txt").write_text("n\n")
+      git_run(nested, "add", "-A")
+      git_run(nested, "commit", "-qm", "nested")
+      with self.assertRaisesRegex(RuntimeError, "nested git repository"):
+        auto_improve.collect_changes(repo, repo, base)
+
 
 if __name__ == "__main__":
   unittest.main()
