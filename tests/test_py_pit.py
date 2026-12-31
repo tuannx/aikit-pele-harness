@@ -155,6 +155,76 @@ class PyPitTests(unittest.TestCase):
         '<c r="B3" t="b"><v>1</v></c>',
     )
 
+  def test_pele_deliverables_render_cell_edge_table(self):
+    import pele_deliverables  # noqa: E402
+    cell = pele_deliverables._render_cell
+    cases = [
+        # cached False must serialize as 0 (not 1)
+        ("C1", {"f": "A1>B1", "v": False}, '<c r="C1" t="b"><f>A1&gt;B1</f><v>0</v></c>'),
+        ("C2", {"f": "SUM(A1:A2)", "v": 2}, '<c r="C2"><f>SUM(A1:A2)</f><v>2.0</v></c>'),
+        ("C3", {"f": "A1&B1", "v": "x"}, '<c r="C3" t="str"><f>A1&amp;B1</f><v>x</v></c>'),
+        ("C4", {"f": "NOW()"}, '<c r="C4"><f>NOW()</f></c>'),
+        # "=" prefix is stripped exactly once from plain formula strings
+        ("D1", "=SUM(A1:A2)", '<c r="D1"><f>SUM(A1:A2)</f></c>'),
+        ("D2", "plain", '<c r="D2" t="inlineStr"><is><t>plain</t></is></c>'),
+        ("D3", None, '<c r="D3" t="inlineStr"><is><t></t></is></c>'),
+        # non-str, non-bool, non-formula values fall through to inlineStr
+        ("D4", {"v": 5}, '<c r="D4" t="inlineStr"><is><t>{\'v\': 5}</t></is></c>'),
+        # tab survives, illegal XML 1.0 control char is stripped
+        ("D5", "a\tb\x01c", '<c r="D5" t="inlineStr"><is><t>a\tbc</t></is></c>'),
+    ]
+    for ref, val, expected in cases:
+      self.assertEqual(cell(ref, val), expected, (ref, val))
+    for bad in (float("nan"), float("inf")):
+      with self.assertRaises(ValueError):
+        cell("E1", {"f": "A1*2", "v": bad})
+      with self.assertRaises(ValueError):
+        cell("E2", bad)
+
+  def test_pele_deliverables_xlsx_write_edges(self):
+    import xml.etree.ElementTree as ET
+    import zipfile
+    import pele_deliverables  # noqa: E402
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      sheets = {
+          "Summary": [["Item", 1], [None, None], ["=A1", {"f": "SUM(B1:B2)", "v": False}]],
+          "": [["x"]],
+      }
+      path = td_p / "nested" / "book.xlsx"
+      pele_deliverables.write_xlsx(path, sheets)
+      # rewriting over an existing workbook/parent dir must stay idempotent
+      pele_deliverables.write_xlsx(path, sheets)
+      with zipfile.ZipFile(path) as zf:
+        s1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        s2 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+      self.assertIn(
+          '<row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c>'
+          '<c r="B1"><v>1.0</v></c></row>',
+          s1,
+      )
+      self.assertIn(
+          '<row r="3"><c r="A3"><f>A1</f></c>'
+          '<c r="B3" t="b"><f>SUM(B1:B2)</f><v>0</v></c></row>',
+          s1,
+      )
+      self.assertNotIn('<row r="0"', s1)
+      self.assertIn('<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row>', s2)
+      self.assertIn('<sheet name="Summary" sheetId="1" r:id="rId1"/>', wb)
+      self.assertIn('<sheet name="Sheet2" sheetId="2" r:id="rId2"/>', wb)
+      ET.fromstring(wb)
+      ET.fromstring(s1)
+      # a '"' in a sheet name must be escaped in the XML attribute
+      quoted = td_p / "quoted.xlsx"
+      pele_deliverables.write_xlsx(quoted, {'A"B': [["x"]]})
+      with zipfile.ZipFile(quoted) as zf:
+        qwb = zf.read("xl/workbook.xml").decode("utf-8")
+      self.assertIn('<sheet name="A&quot;B" sheetId="1" r:id="rId1"/>', qwb)
+      self.assertEqual(ET.fromstring(qwb).findall(".//{*}sheet")[0].get("name"), 'A"B')
+      with self.assertRaises(ValueError):
+        pele_deliverables.write_xlsx(td_p / "empty.xlsx", {})
+
   def test_module_import_pins_tools_dir_at_sys_path_index_zero(self):
     import subprocess
     tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
