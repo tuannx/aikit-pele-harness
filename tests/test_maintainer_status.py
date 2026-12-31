@@ -2,6 +2,7 @@
 # Copyright (c) 2026 AI Kit LLC
 """The maintainer report must show the verified 8-task goal, not the stale 6-task one."""
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -45,6 +46,90 @@ class MaintainerStatusTests(unittest.TestCase):
         self.assertNotIn("six-task", out.lower())
         self.assertIn("2027-01-05", out)
         self.assertIn("status: missed", out)
+
+    # --- deterministic mutant-kill table -------------------------------------
+
+    @staticmethod
+    def _run_report(gh=None):
+        kw = {"side_effect": gh} if callable(gh) else {"return_value": gh}
+        with mock.patch.object(maintainer_status, "gh", **kw):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = maintainer_status.main()
+        return rc, buf.getvalue()
+
+    def test_gh_subprocess_contract_and_return_table(self):
+        class _Proc:
+            def __init__(self, stdout, returncode):
+                self.stdout, self.returncode = stdout, returncode
+
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            return _Proc('{"ok": 1}', 0)
+
+        with mock.patch.object(maintainer_status.subprocess, "run", fake_run):
+            self.assertEqual(maintainer_status.gh("run", "list"), {"ok": 1})
+        self.assertEqual(calls[0][0], ["gh", "run", "list"])
+        self.assertEqual(calls[0][1],
+                         {"capture_output": True, "text": True, "timeout": 60})
+
+        # returncode != 0 must yield None even when stdout is non-empty (kills And->Or)
+        cases = [((0, '{"a": 1}'), {"a": 1}), ((0, "   "), None),
+                 ((1, "123"), None), ((1, '{"a": 1}'), None), ((0, '{"b": 2}'), {"b": 2})]
+        for (rc_, stdout), expected in cases:
+            with mock.patch.object(maintainer_status.subprocess, "run",
+                                   return_value=_Proc(stdout, rc_)):
+                self.assertEqual(maintainer_status.gh("issue", "list"), expected,
+                                 f"returncode={rc_} stdout={stdout!r}")
+
+    def test_days_left_divides_by_86400(self):
+        now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        cases = [("2026-01-03T00:00:00+00:00", 2.0),
+                 ("2026-01-01T06:00:00+00:00", 0.25),
+                 ("2026-01-01T00:00:00+00:00", 0.0),
+                 ("2025-12-31T00:00:00+00:00", -1.0)]
+        for at, expected in cases:
+            self.assertAlmostEqual(maintainer_status.days_left(at, now), expected,
+                                   places=6, msg=at)
+
+    def test_gain_needed_is_target_minus_harness(self):
+        with open(os.path.join(ROOT, "maintainer", "goal.json")) as fh:
+            m = json.load(fh)["metrics"]["eight_task_average"]
+        diff = f"gain needed {m['target'] - m['current_harness']:+.3f}"
+        summed = f"gain needed {m['target'] + m['current_harness']:+.3f}"
+        rc, out = self._run_report(None)
+        self.assertEqual(rc, 0)
+        self.assertIn(diff, out)
+        self.assertNotIn(summed, out)
+
+    def test_hard_date_flag_boundary_table(self):
+        cases = [(0.0, "(0.0 days left)"), (1.5, "(1.5 days left)"), (-0.5, "(PASSED)")]
+        for left, expected in cases:
+            with mock.patch.object(maintainer_status, "days_left", return_value=left):
+                rc, out = self._run_report(None)
+            self.assertEqual(rc, 0)
+            self.assertIn(expected, out, f"days_left={left}")
+            if left == 0.0:
+                self.assertNotIn("(PASSED)", out)
+
+    def test_latest_ci_run_uses_the_first_entry_only(self):
+        runs = [{"status": "completed", "conclusion": "success",
+                 "url": "https://x/run/one", "headSha": "aaaaaaa1111"},
+                {"status": "completed", "conclusion": "failure",
+                 "url": "https://x/run/two", "headSha": "bbbbbbb2222"}]
+
+        def fake_gh(*args):
+            return runs if args[0] == "run" else []
+
+        rc, out = self._run_report(fake_gh)
+        self.assertEqual(rc, 0)
+        self.assertIn("at aaaaaaa https://x/run/one", out)
+        self.assertIn("completed/success", out)
+        self.assertNotIn("bbbbbbb", out)
+        self.assertNotIn("run/two", out)
+        self.assertNotIn("Main is red", out)
 
 
 if __name__ == "__main__":
