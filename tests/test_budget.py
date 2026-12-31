@@ -356,6 +356,49 @@ class VerificationBudgetTests(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(sleeps, [])
     self.assertEqual(remaining, [])
 
+  async def test_pace_allows_a_call_exactly_at_the_min_interval(self):
+    # The interval check is `now - last >= MIN_INTERVAL`: a newest request
+    # exactly MIN_INTERVAL old already satisfies it, so with token budget to
+    # spare the call must go through without waiting.
+    now = 1_000_000.0
+    waited, sleeps, remaining = await self.run_pace(
+        now=now,
+        sent=[(now - 4.5, 10)],
+        est_tokens=100,
+        min_interval=4.5,
+        tpm_limit=10 ** 6,
+    )
+    self.assertFalse(waited)
+    self.assertEqual(sleeps, [])
+    self.assertEqual(remaining, [(now - 4.5, 10)])
+
+  async def test_pace_allows_a_prompt_that_fills_the_token_budget_exactly(self):
+    # The token check is `used + est_tokens <= TPM_LIMIT`: a prompt landing
+    # exactly on the limit fits and must not wait.
+    now = 1_000_000.0
+    waited, sleeps, _ = await self.run_pace(
+        now=now,
+        sent=[(now - 30, 40)],
+        est_tokens=60,
+        min_interval=4.5,
+        tpm_limit=100,
+    )
+    self.assertFalse(waited)
+    self.assertEqual(sleeps, [])
+
+  async def test_pace_waits_when_the_prompt_overshoots_the_token_budget(self):
+    # One token over the limit is too many: the call must wait.
+    now = 1_000_000.0
+    waited, sleeps, _ = await self.run_pace(
+        now=now,
+        sent=[(now - 30, 40)],
+        est_tokens=61,
+        min_interval=4.5,
+        tpm_limit=100,
+    )
+    self.assertTrue(waited)
+    self.assertEqual(sleeps, [1.0])
+
   async def test_recover_does_not_sleep_past_the_deadline(self):
     class DummySession:
       def __init__(self):

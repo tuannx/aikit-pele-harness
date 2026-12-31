@@ -391,5 +391,61 @@ class MCPGatewayTests(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(fake.calls, [("lookup", {"query": "beam"})])
 
 
+class MCPResultRenderingTests(unittest.IsolatedAsyncioTestCase):
+  """MCPServer.call must render every content block kind faithfully."""
+
+  def server_returning(self, result):
+    server = serve.MCPServer(
+        FakeSession({}), {"url": "http://fake/docs", "name": "docs"})
+
+    async def call_tool(name, arguments):
+      return result
+
+    server.call_tool = call_tool
+    return server
+
+  async def test_resource_block_is_rendered_as_its_inner_resource_json(self):
+    resource = {"uri": "file:///tmp/a.txt", "text": "beam data"}
+    server = self.server_returning({
+        "content": [{"type": "resource", "resource": resource}],
+    })
+    out = await server.call("lookup", {})
+    self.assertEqual(out, json.dumps(resource))
+    self.assertNotIn('"type": "resource"', out)
+
+  async def test_resource_link_block_is_rendered_as_the_whole_link_item(self):
+    link = {
+        "type": "resource_link",
+        "uri": "file:///tmp/b.txt",
+        "name": "b.txt",
+    }
+    server = self.server_returning({"content": [link]})
+    out = await server.call("lookup", {})
+    self.assertEqual(out, json.dumps(link))
+
+  async def test_unprintable_content_kind_is_described_without_none(self):
+    server = self.server_returning({
+        "content": [{"type": "image", "data": "aa"}, {}],
+    })
+    out = await server.call("lookup", {})
+    self.assertEqual(
+        out, "[image content not shown]\n[unknown content not shown]")
+
+  async def test_structured_content_only_fills_in_when_content_is_empty(self):
+    with_text = self.server_returning({
+        "content": [{"type": "text", "text": "hi"}],
+        "structuredContent": {"n": 1},
+    })
+    self.assertEqual(await with_text.call("lookup", {}), "hi")
+    without_text = self.server_returning({
+        "content": [],
+        "structuredContent": {"n": 1},
+    })
+    self.assertEqual(
+        await without_text.call("lookup", {}), '{"n": 1}')
+    no_content = self.server_returning({"content": []})
+    self.assertEqual(await no_content.call("lookup", {}), "(no content)")
+
+
 if __name__ == "__main__":
   unittest.main()
