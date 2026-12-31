@@ -209,6 +209,27 @@ class _LoopbackProcess:
         return self._out.pop(0) if self._out else b""
 
 
+class _OneShotStderr:
+    """Stand-in for a child's stderr pipe: yields queued chunks, then EOF."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    async def read(self, _size):
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class _SilentProcess(_LoopbackProcess):
+    """A child that records writes but never answers and whose stdout ends at EOF."""
+
+    def __init__(self, stderr_chunks):
+        super().__init__()
+        self.stderr = _OneShotStderr(stderr_chunks)
+
+    def write(self, data):
+        self.received.append(data)
+
+
 class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
     """The stdio client must frame JSON-RPC and render content like the gateway."""
 
@@ -276,6 +297,22 @@ class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await without_text.call("lookup", {}), '{"n": 1}')
         no_content = self.server_returning({"content": []})
         self.assertEqual(await no_content.call("lookup", {}), "(no content)")
+
+    async def test_stderr_drain_keeps_the_tail_of_a_dead_servers_output(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        server.proc = _SilentProcess([b"fatal: bad config\n", b""])
+        await server._drain_stderr()
+        self.assertIn("fatal: bad config", server._stderr_tail)
+
+    async def test_early_exit_error_quotes_the_stderr_tail(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        server.proc = _SilentProcess([b"fatal: bad config\n", b""])
+        await server._drain_stderr()
+        with self.assertRaises(serve.taskbridge.MCPError) as ctx:
+            await server.rpc("tools/list")
+        message = str(ctx.exception)
+        self.assertIn("closed its output", message)
+        self.assertIn("fatal: bad config", message)
 
 
 class RunLocalMCPSpecTests(unittest.TestCase):

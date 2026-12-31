@@ -119,9 +119,11 @@ act inside it, and bash starts in {workdir}. Read the task and the files it poin
 code, not by hand; verify dimensional units (SI/US) and cross-check governing numbers with an independent equation or \
 balance check. Batch your work to spend fewer calls: issue every independent tool call in the same turn (parallel \
 tool calls) instead of one per turn, use a tool's batch/cases argument when it has one, and never repeat a call with \
-identical arguments. Write each deliverable exactly where and in the format the task asks, then open it again to \
-check it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and \
-the key results.{mcp}"""
+identical arguments. When the task's own tools already compute a quantity (a beam, a unit conversion, \
+hydraulics or a fire check), call that tool once with its full SI input list instead of recomputing it in bash, and \
+converting several quantities at once is one call, not one call each. Write each deliverable exactly where and in \
+the format the task asks, then open it again to check it. When you are done, reply without calling a tool: a \
+short summary of each deliverable, where it is, and the key results.{mcp}"""
 
 
 def tool(name, description, required=None, **params):
