@@ -121,6 +121,10 @@ def _run_one(
   except subprocess.TimeoutExpired:
     rc = 124
     err = f"subprocess timeout after {timeout_sec}s"
+  except OSError as exc:
+    # Launch failure (missing interpreter, bad cwd, EAGAIN): record an error row
+    # instead of aborting the whole paired bench. rc keeps its non-zero default.
+    err = f"subprocess launch failed: {exc}"[:240]
   finally:
     if os.path.exists(out_path):
       os.unlink(out_path)
