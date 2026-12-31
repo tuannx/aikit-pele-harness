@@ -468,6 +468,77 @@ class ColabBatchTests(unittest.TestCase):
         self.assertIn("pele-test", colab_calls[-1])
         self.assertNotIn("GEMINI_API_KEY=not-a-real-key", buf.getvalue())
 
+    def test_run_grid_real_loop_numbers_trials_from_one_and_makes_nested_json_out(self):
+        # guards the non-dry-run loop: `enumerate(trials, 1)` is 1-based,
+        # `grid_path.parent.mkdir(parents=True, exist_ok=True)` creates a
+        # missing nested --json-out dir, and the final grid line is flushed
+        seen = []
+        printed = []
+
+        def fake_trial(args, trial, index, total, out_dir, env):
+            seen.append((trial["arm"], index, total))
+            return {"arm": trial["arm"], "score": 1.0, "wall_s": 1.0, "error": None}
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d) / "out"
+            grid_path = Path(d) / "deep" / "nested" / "grid.json"
+            self.assertFalse(grid_path.parent.exists())
+            args = argparse.Namespace(
+                arms="b0,v1", repeats=1, dry_run=False, task="tasks/beam-mini",
+                model="gemini-helium", max_calls=3, out_dir=str(out_dir),
+                json_out=str(grid_path), verify_extra=6, commit="deadbeef",
+                min_interval=0.0, timeout_min=1.0, base_url=None)
+            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "not-a-real-key"}, clear=True), \
+                    mock.patch.object(colab_batch, "_run_one_trial", side_effect=fake_trial), \
+                    mock.patch("builtins.print",
+                               side_effect=lambda *a, **k: printed.append((a, k))):
+                rc = colab_batch.run_grid(args)
+            self.assertEqual(rc, 0)
+            grid = json.loads(grid_path.read_text())
+        self.assertEqual(seen, [("b0", 1, 2), ("v1", 2, 2)])
+        self.assertEqual([row["arm"] for row in grid["rows"]], ["b0", "v1"])
+        grid_prints = [p for p in printed
+                       if p[0] and str(p[0][0]).startswith("[batch] grid ->")]
+        self.assertEqual(len(grid_prints), 1)
+        self.assertEqual(grid_prints[0][0],
+                         (f"[batch] grid -> {grid_path.resolve()}",))
+        self.assertIs(grid_prints[0][1]["flush"], True)
+
+    def test_remote_dry_run_default_out_path_git_kwargs_and_commit_returncode(self):
+        # guards `out_path = ... if args.out else ROOT / "runs" / f"colab-batch-{now}.json"`
+        # (path joins, not multiplications, when --out is omitted), the
+        # `subprocess.run(..., capture_output=True, text=True, timeout=10)`
+        # kwargs, and `commit = ... if done.returncode == 0 else None`
+        git_ok = subprocess.CompletedProcess(["git"], 0, "deadbeef\n", "")
+        git_bad = subprocess.CompletedProcess(["git"], 1, "", "not a repo")
+
+        def dry_run(git_result):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(colab_batch.subprocess, "run",
+                                      return_value=git_result) as git, \
+                    contextlib.redirect_stdout(buf):
+                rc = colab_batch.main(["remote", "--dry-run", "--arms", "b0",
+                                       "--repeats", "1", "--session", "pele-test"])
+            return rc, buf.getvalue(), git
+
+        rc, out, git = dry_run(git_ok)
+        self.assertEqual(rc, 0)
+        self.assertIn("commit=deadbeef", out)
+        self.assertIn(f"grid would download to: {colab_batch.ROOT / 'runs'}", out)
+        self.assertRegex(out, r"colab-batch-\d{8}-\d{6}\.json")
+        cmd = git.call_args.args[0]
+        self.assertEqual(cmd[:4], ["git", "-C", str(colab_batch.ROOT), "rev-parse"])
+        kwargs = git.call_args.kwargs
+        self.assertIs(kwargs["capture_output"], True)
+        self.assertIs(kwargs["text"], True)
+        self.assertEqual(kwargs["timeout"], 10)
+        # a failing git rev-parse leaves commit unset (prints '?'), not stdout
+        rc, out, _ = dry_run(git_bad)
+        self.assertEqual(rc, 0)
+        self.assertIn("commit=?", out)
+        self.assertNotIn("deadbeef", out)
+
 
 if __name__ == "__main__":
     unittest.main()
