@@ -134,6 +134,46 @@ class PyPitTests(unittest.TestCase):
       self.assertTrue(rep["delta_v1_minus_b0"]["cost_le_baseline"])
       self.assertEqual(rep["delta_v1_minus_b0"]["calls_delta"], -5)
 
+  def test_module_import_pins_tools_dir_at_sys_path_index_zero(self):
+    import subprocess
+    tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
+    target = os.path.join(tools_dir, "py_pit.py")
+    probe = (
+        "import importlib.util, sys;"
+        "spec = importlib.util.spec_from_file_location('py_pit_probe', r'%s');"
+        "mod = importlib.util.module_from_spec(spec);"
+        "sys.modules['py_pit_probe'] = mod;"
+        "spec.loader.exec_module(mod);"
+        "print(sys.path[0]);"
+        "print(mod.proc_tree.__name__)"
+    ) % target
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    self.assertEqual(proc.returncode, 0, proc.stderr)
+    lines = proc.stdout.strip().splitlines()
+    self.assertEqual(lines[0], tools_dir)
+    self.assertEqual(lines[1], "proc_tree")
+
+  def test_mutant_spec_dataclass_is_frozen(self):
+    import dataclasses
+    spec = py_pit.MutantSpec(1, "int_const", 1, 0, "0->1", "x = 1\n")
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      setattr(spec, "kind", "binop")
+
+  def test_collect_mutant_sites_default_max_mutants_is_unbounded(self):
+    mutants = py_pit._collect_mutant_sites("def f(x):\n  return x + 1\n")
+    self.assertEqual(
+        [(m.kind, m.description) for m in mutants],
+        [("binop", "Add->Sub"), ("int_const", "1->0")],
+    )
+
+  def test_visit_defaults_for_lineless_ast_nodes(self):
+    src = Path(py_pit.__file__).read_text(encoding="utf-8")
+    self.assertIn('line = getattr(node, "lineno", 0)', src)
+    self.assertIn('col = getattr(node, "col_offset", 0)', src)
+
 
 if __name__ == "__main__":
   unittest.main()
