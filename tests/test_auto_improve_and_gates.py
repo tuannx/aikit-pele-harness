@@ -416,6 +416,16 @@ class WorkflowAndGateTests(unittest.TestCase):
     )
     self.assertEqual((key, model, url, interval), ("ds-test", "deepseek-chat", "https://api.deepseek.com/v1", "0.2"))
 
+    # A deepseek model NAME selects DeepSeek even when the provider preset says
+    # otherwise (kills Cmp In->NotIn on run_local.py `"deepseek" in model.lower()`).
+    key_n, model_n, url_n, interval_n = run_local.resolve_provider_defaults(
+        "gemini", "DeepSeek-R1", None, None,
+        env={"DEEPSEEK_API_KEY": "ds-name", "GEMINI_API_KEY": "gm-name"},
+    )
+    self.assertEqual(
+        (key_n, model_n, url_n, interval_n),
+        ("ds-name", "DeepSeek-R1", run_local.DEEPSEEK_OPENAI, "0.2"))
+
     # Preserves Gemini default when GEMINI_API_KEY is set
     key_g, model_g, url_g, interval_g = run_local.resolve_provider_defaults(
         "auto", None, None, None, env={"GEMINI_API_KEY": "gm-test"},
@@ -483,6 +493,10 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertIn("=== RESULT ===", p.stdout, p.stdout[-1000:] + p.stderr[-1000:])
     res_json = json.loads(p.stdout.split("=== RESULT ===", 1)[1].split("workdir kept", 1)[0])
     self.assertEqual(res_json["model"], "deepseek-chat")
+    # The banner and the RESULT both report the arm from --no-verify (kills
+    # negate_drop on run_local.py `not args.no_verify`).
+    self.assertIn("verify=False", p.stdout)
+    self.assertFalse(res_json["verify"])
     self.assertEqual(res_json["tokens"]["cached"], 400)
     self.assertEqual(captured[0]["max_completion_tokens"], 8192)
     self.assertNotIn("reasoning_effort", captured[0])
