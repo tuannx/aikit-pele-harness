@@ -344,6 +344,76 @@ class ColabBatchTests(unittest.TestCase):
                          [(arm_line,), (delta_line,), (arm_line,)])
         self.assertTrue(all(p[1]["flush"] is True for p in printed))
 
+    def test_run_grid_dry_run_numbers_trials_from_one_and_labels_verify_arm(self):
+        # guards `enumerate(trials, 1)` (1-based, not 0) and
+        # `trial["arm"] == "b0"` (b0 -> verify off, v1 -> verify on)
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(buf):
+            rc = colab_batch.main(["run", "--dry-run", "--arms", "b0,v1", "--repeats", "1"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("trial 1/2: arm=b0 repeat=1 verify=off (baseline)", out)
+        self.assertIn("trial 2/2: arm=v1 repeat=1 verify=on (harness)", out)
+        self.assertNotIn("trial 0/", out)
+
+    def test_run_grid_creates_nested_out_dir_and_resolves_commit(self):
+        # guards `out_dir.mkdir(parents=True, exist_ok=True)`:
+        #   parents=True on a missing nested dir and exist_ok=True on an
+        #   already-existing one; plus the commit chain
+        #   `commit = args.commit or os.environ.get("PELE_COMMIT")`,
+        #   `if not commit:` (git only when still unset),
+        #   `capture_output=True, text=True` and
+        #   `commit = ... if done.returncode == 0 else None`
+        row = {"arm": "b0", "score": 1.0, "wall_s": 1.0, "error": None}
+        git_ok = subprocess.CompletedProcess(["git"], 0, "deadbeef\n", "")
+        git_bad = subprocess.CompletedProcess(["git"], 1, "", "not a repo")
+
+        def run_once(out_dir, commit, env_extra, git_result):
+            args = argparse.Namespace(
+                arms="b0", repeats=1, dry_run=False, task="tasks/beam-mini",
+                model="gemini-helium", max_calls=3, out_dir=str(out_dir),
+                json_out=None, verify_extra=6, commit=commit, min_interval=0.0,
+                timeout_min=1.0)
+            env = {"GEMINI_API_KEY": "not-a-real-key", **env_extra}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(colab_batch, "_run_one_trial", return_value=row), \
+                    mock.patch.object(colab_batch.subprocess, "run",
+                                      return_value=git_result) as git, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = colab_batch.run_grid(args)
+            self.assertEqual(rc, 0)
+            grid = json.loads((Path(out_dir) / "colab-grid.json").read_text())
+            return grid["harness_commit"], git
+
+        with tempfile.TemporaryDirectory() as d:
+            nested = Path(d) / "deep" / "nested" / "out"
+            self.assertFalse(nested.exists())
+            # missing nested dir -> needs parents=True; explicit --commit wins
+            # over git and git is never consulted
+            got, git = run_once(nested, "explicit-sha", {}, git_ok)
+            self.assertEqual(got, "explicit-sha")
+            self.assertFalse(git.called)
+            # same dir again -> needs exist_ok=True
+            got, _ = run_once(nested, "explicit-sha", {}, git_ok)
+            self.assertEqual(got, "explicit-sha")
+            # no --commit: PELE_COMMIT is used verbatim, git still not called
+            got, git = run_once(nested, None, {"PELE_COMMIT": "env-sha"}, git_ok)
+            self.assertEqual(got, "env-sha")
+            self.assertFalse(git.called)
+            # nothing set: git rev-parse runs with text/captured output
+            got, git = run_once(nested, None, {}, git_ok)
+            self.assertEqual(got, "deadbeef")
+            self.assertTrue(git.called)
+            cmd = git.call_args.args[0]
+            self.assertEqual(cmd[:4], ["git", "-C", str(colab_batch.ROOT), "rev-parse"])
+            kwargs = git.call_args.kwargs
+            self.assertIs(kwargs["capture_output"], True)
+            self.assertIs(kwargs["text"], True)
+            # a failing git rev-parse records no commit rather than its stdout
+            got, _ = run_once(nested, None, {}, git_bad)
+            self.assertIsNone(got)
+
     def test_remote_dry_run_needs_no_key_and_prints_the_plan(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
             buf = io.StringIO()
