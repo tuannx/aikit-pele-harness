@@ -44,12 +44,28 @@ PIT_TARGETS = {
     "tools/pele_calc_mcp.py": "tests/test_pele_calc_mcp.py",
     "tools/colab_batch.py": "tests/test_colab_batch.py",
     "tools/pre_push_gate.py": "tests/test_auto_improve_and_gates.py",
+    "serve.py": "tests/test_budget.py tests/test_e2e_mock.py tests/test_mcp.py tests/test_stdio_mcp.py tests/test_tools.py",
+    "local_session.py": "tests/test_local_session.py",
+    "run_local.py": "tests/test_local_session.py tests/test_auto_improve_and_gates.py",
+    "tools/hooks_guard.py": "tests/test_auto_improve_and_gates.py",
+    "tools/py_pit.py": "tests/test_py_pit.py",
+    "tools/check_notebook.py": "tests/test_check_notebook.py",
+    "tools/maintainer_status.py": "tests/test_maintainer_status.py",
+    "tools/auto_improve.py": "tests/test_auto_improve_and_gates.py",
 }
 AUTO_PIT_CASCADE = (
     "verify.py",
     "tools/pele_calc_mcp.py",
     "tools/colab_batch.py",
     "tools/pre_push_gate.py",
+    "serve.py",
+    "local_session.py",
+    "run_local.py",
+    "tools/hooks_guard.py",
+    "tools/py_pit.py",
+    "tools/check_notebook.py",
+    "tools/maintainer_status.py",
+    "tools/auto_improve.py",
 )
 
 
@@ -511,6 +527,9 @@ def main(argv=None):
   if not baseline["gate_ok"]:
     print("[pele-loop] ERROR: baseline pre_push_gate failed; refusing to evolve from red baseline", file=sys.stderr)
     return 1
+  if not args.live_bench and baseline["py_pit_bps"] >= 10000:
+    print(f"[pele-loop] ALL PIT targets saturated at 10000 bps (last={pit_target}); skipping offline rounds to save tokens")
+    return 0
 
   if args.dry_run:
     plan = {
