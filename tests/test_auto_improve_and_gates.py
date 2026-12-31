@@ -680,6 +680,60 @@ class WorkflowAndGateTests(unittest.TestCase):
       self.assertEqual(res["error"], "RuntimeError: boom")
       self.assertEqual(res["final_message"], "")
 
+  def test_run_local_main_writes_out_into_existing_dir_and_removes_temp_workdir(self):
+    """Kills the surviving run_local.py bool_const mutants at lines 159 and 166.
+
+    - line 159 `os.makedirs(..., exist_ok=True)`: `--out` into a folder that
+      already exists must merge instead of raising FileExistsError.
+    - line 166 `shutil.rmtree(workdir, ignore_errors=True)`: the default cleanup
+      (no --keep, no --workdir) must ignore errors so a leftover file that cannot
+      be deleted never turns a finished run into a crash.
+    """
+    def make_task(root):
+      task = os.path.join(root, "task")
+      os.makedirs(os.path.join(task, "data"))
+      with open(os.path.join(task, "data", "input.txt"), "w", encoding="utf-8") as fh:
+        fh.write("from-task")
+      with open(os.path.join(task, "instruction.md"), "w", encoding="utf-8") as fh:
+        fh.write("work in {workdir}")
+      return task
+
+    fake_serve = types.ModuleType("serve")
+
+    async def _solve(session):
+      session.final_message = "DONE"
+
+    fake_serve.solve = _solve
+
+    with tempfile.TemporaryDirectory() as tmp:
+      task = make_task(tmp)
+      workdir = os.path.join(tmp, "wd")
+      os.makedirs(workdir)
+      out_dir = os.path.join(tmp, "out")
+      os.makedirs(out_dir)  # pre-existing: exist_ok=False would raise here
+      out_path = os.path.join(out_dir, "result.json")
+      rmtree_calls = []
+
+      def fake_rmtree(path, ignore_errors=False, **kw):
+        rmtree_calls.append((path, ignore_errors))
+
+      with mock.patch.dict(sys.modules, {"serve": fake_serve}), \
+          mock.patch.object(sys, "argv", [
+              "run_local.py", "--task", task, "--provider", "gemini",
+              "--out", out_path]), \
+          mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gm-test", "PELE_MCP_SERVERS": ""}), \
+          mock.patch.object(run_local.tempfile, "mkdtemp", lambda **kw: workdir), \
+          mock.patch.object(run_local.shutil, "rmtree", fake_rmtree), \
+          mock.patch("builtins.print", lambda *a, **kw: None):
+        rc = run_local.main()
+
+      self.assertEqual(rc, 0)
+      with open(out_path, encoding="utf-8") as fh:
+        written = json.load(fh)
+      self.assertEqual(written["final_message"], "DONE")
+      # Default cleanup removed the temp workdir with ignore_errors=True.
+      self.assertEqual(rmtree_calls, [(workdir, True)])
+
   def test_serve_system_prompt_mandates_call_batching(self):
     """Pins the PELE call-efficiency guidance (parallel calls, batch args, no repeats)."""
     src = Path(os.path.join(ROOT, "serve.py")).read_text(encoding="utf-8")

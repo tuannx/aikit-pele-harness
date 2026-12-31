@@ -320,6 +320,65 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertIn("batch[1]:", msg)
     self.assertIn("did you mean 'kip'?", msg)
 
+  def test_any_calculator_accepts_cases_batch_in_one_call(self):
+    """`cases=[...]` sweeps a catalog (NPS candidates, sections) in ONE model call."""
+    msg = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "eng_mep_hydraulics_cooling", "arguments": {"cases": [
+            {"mode": "cooling", "mass_flow_kg_s": 1.0, "delta_T_K": 10.0},
+            {"mode": "cooling", "mass_flow_kg_s": 2.0, "delta_T_K": 10.0},
+        ]}},
+    }
+    reply = pele_calc_mcp.handle_rpc(msg)
+    data = reply["result"]["structuredContent"]
+    self.assertEqual(data["tool"], "eng_mep_hydraulics_cooling")
+    self.assertEqual(data["count"], 2)
+    self.assertEqual(len(data["results"]), 2)
+    # Each batched result is bit-identical to its single-call counterpart.
+    for case, item in zip(msg["params"]["arguments"]["cases"], data["results"]):
+      single = pele_calc_mcp.eng_mep_hydraulics_cooling(dict(case))
+      self.assertEqual(item, single)
+    self.assertAlmostEqual(data["results"][1]["sensible_cooling_kW"],
+                           2.0 * data["results"][0]["sensible_cooling_kW"], places=9)
+
+    # Absent `cases` keeps the single-input path (the plain call is unchanged).
+    plain = pele_calc_mcp.handle_rpc({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "eng_convert_units",
+                   "arguments": {"value": 10.0, "from_unit": "kip", "to_unit": "kN"}},
+    })
+    self.assertNotIn("results", plain["result"]["structuredContent"])
+    self.assertAlmostEqual(plain["result"]["structuredContent"]["value"], 44.482216, places=4)
+
+    # Bad batches are rejected with an actionable, index-naming message (one retry).
+    for bad in ([], "not-a-list", {"mode": "cooling"}):
+      reply = pele_calc_mcp.handle_rpc({
+          "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+          "params": {"name": "eng_convert_units", "arguments": {"cases": bad}},
+      })
+      self.assertIs(reply["result"]["isError"], True)
+      self.assertIn("cases must be a non-empty list", reply["result"]["content"][0]["text"])
+
+    non_object = pele_calc_mcp.handle_rpc({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "eng_convert_units", "arguments": {"cases": ["nope"]}},
+    })
+    self.assertIs(non_object["result"]["isError"], True)
+    self.assertIn("cases[0] must be an object", non_object["result"]["content"][0]["text"])
+
+    # A failing case names its own index and keeps the self-correcting unit hint.
+    bad_case = pele_calc_mcp.handle_rpc({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "eng_convert_units", "arguments": {"cases": [
+            {"value": 1.0, "from_unit": "m", "to_unit": "ft"},
+            {"value": 1.0, "from_unit": "kips", "to_unit": "kN"},
+        ]}},
+    })
+    text = bad_case["result"]["content"][0]["text"]
+    self.assertIs(bad_case["result"]["isError"], True)
+    self.assertIn("cases[1]:", text)
+    self.assertIn("did you mean 'kip'?", text)
+
   def test_verify_numbers_tool(self):
     res = pele_calc_mcp.eng_verify_numbers({
         "got": {"a": 100.5, "ok": True},

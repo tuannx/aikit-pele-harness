@@ -33,7 +33,9 @@ INSTRUCTIONS = (
     "eng_verify_numbers once at the end with all got/reference pairs; (5) never "
     "repeat a call with identical arguments - reuse the structuredContent you "
     "already have; (6) when a call errors, fix the argument or unit token the "
-    "error names in ONE retry instead of resending the same arguments."
+    "error names in ONE retry instead of resending the same arguments; (7) every "
+    "calculator also accepts cases=[{...}, ...] to run several inputs in ONE "
+    "call - use it for catalog sweeps instead of one call per case."
 )
 
 # Unit conversion tables grouped by physical dimension (to canonical SI base).
@@ -1035,6 +1037,27 @@ TOOL_DEFS = [
 ]
 
 
+def _run_cases(handler, name, cases):
+  """Runs one handler over a list of argument objects in a SINGLE tool call.
+
+  Catalog sweeps (every NPS candidate, every column section, every clay layer)
+  otherwise cost one model call per case; `cases=[{...}, ...]` answers the whole
+  sweep at once, and any failing case is reported with its index so one retry
+  fixes it.
+  """
+  if not isinstance(cases, list) or not cases:
+    raise ValueError("cases must be a non-empty list of argument objects")
+  results = []
+  for idx, case in enumerate(cases):
+    if not isinstance(case, dict):
+      raise ValueError(f"cases[{idx}] must be an object of tool arguments")
+    try:
+      results.append(handler(dict(case)))
+    except (KeyError, TypeError, ValueError) as exc:
+      raise ValueError(f"cases[{idx}]: {exc}") from exc
+  return {"tool": name, "results": results, "count": len(results)}
+
+
 def handle_rpc(msg: dict):
   method = msg.get("method")
   mid = msg.get("id")
@@ -1068,7 +1091,10 @@ def handle_rpc(msg: dict):
           },
       }
     try:
-      data = handler(arguments)
+      cases = arguments.get("cases") if isinstance(arguments, dict) else None
+      data = (
+          _run_cases(handler, name, cases) if cases is not None else handler(arguments)
+      )
       return {
           "jsonrpc": "2.0",
           "id": mid,
