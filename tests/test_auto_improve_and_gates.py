@@ -562,6 +562,98 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(res["mean_score"], 1.0)
     self.assertEqual(set(res["tasks"].keys()), {"beam-mini", "footing-mini", "diaphragm-mini"})
 
+  def test_synthetic_public_benchmark_preexisting_output_dir_and_bearing_boundary(self):
+    """Kills makedirs exist_ok=True->False (all 3 tasks) and bearing_ok LtE->Lt (exact equality)."""
+    real_td = tempfile.TemporaryDirectory
+
+    @contextlib.contextmanager
+    def _preexisting_output_dir(prefix=None, dir=None):
+      with real_td(prefix=prefix) as td:
+        os.makedirs(os.path.join(td, "output"), exist_ok=True)
+        yield td
+
+    with mock.patch.object(auto_improve.tempfile, "TemporaryDirectory",
+                           side_effect=_preexisting_output_dir):
+      res = auto_improve.run_synthetic_public_benchmark()
+    self.assertTrue(res["all_perfect"], res)
+    self.assertEqual(res["mean_score"], 1.0)
+
+    # footing boundary: q_applied == q_allowable exactly -> bearing_ok must be True (<= not <).
+    grader_src = (
+        "import json, os\n"
+        "def grade(workdir):\n"
+        "  p = json.load(open(os.path.join(workdir, 'output', 'results.json')))\n"
+        "  ok = p['bearing_ok'] is True and p['q_applied_kPa'] == 100.0\n"
+        "  return {'score': 1.0 if ok else 0.0, 'bearing_ok': p['bearing_ok']}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      (root / "tasks").mkdir()
+      for name in ("beam-mini", "diaphragm-mini"):
+        (root / "tasks" / name).symlink_to(auto_improve.ROOT / "tasks" / name)
+      foot = root / "tasks" / "footing-mini"
+      (foot / "data").mkdir(parents=True)
+      (foot / "data" / "footing.json").write_text(json.dumps({
+          "width_B_m": 2.0, "length_L_m": 2.0, "depth_m": 1.0, "column_load_kN": 400.0,
+          "soil": {"cohesion_kPa": 10.0, "friction_angle_deg": 30.0, "unit_weight_kN_m3": 18.0,
+                   "poisson_ratio": 0.3, "influence_factor_Is": 0.88, "elastic_modulus_Es_kPa": 28000.0},
+          "clay_layer": {"thickness_m": 2.0, "e0": 0.9, "Cc": 0.25,
+                         "sigma0_kPa": 90.0, "dsigma_kPa": 35.0},
+          "required_fs_bearing": 3.0, "allowable_settlement_mm": 50.0,
+      }), encoding="utf-8")
+      (foot / "grader.py").write_text(grader_src, encoding="utf-8")
+      bearing = {"q_ultimate_kPa": 300.0, "q_allowable_kPa": 100.0}
+      settlement = {"elastic_settlement_mm": 1.0, "consolidation_settlement_mm": 2.0,
+                    "total_settlement_mm": 3.0, "settlement_ok": True}
+      with mock.patch.object(auto_improve, "ROOT", root), \
+          mock.patch.object(auto_improve.pele_calc_mcp, "eng_geotech_bearing", return_value=bearing), \
+          mock.patch.object(auto_improve.pele_calc_mcp, "eng_footing_settlement", return_value=settlement):
+        res = auto_improve.run_synthetic_public_benchmark()
+      self.assertEqual(res["tasks"]["footing-mini"]["score"], 1.0, res["tasks"]["footing-mini"])
+      self.assertEqual(res["tasks"]["footing-mini"]["bearing_ok"], True)
+      self.assertTrue(res["all_perfect"], res)
+
+  def test_run_alien_pit_gate_resolves_alien_dir_env_and_default(self):
+    """Kills Or->And on ALIEN_DIR env lookup: env dir wins; unset falls back to DEFAULT_ALIEN_DIR."""
+    def _make_alien(base):
+      (base / "build").mkdir(parents=True)
+      (base / "build" / "alien").write_text("#!/bin/sh\n", encoding="utf-8")
+      return base
+
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      env_alien = _make_alien(tmp / "env-alien")
+      default_alien = _make_alien(tmp / "default-alien")
+      pit_bin = tmp / "alien-pit"
+      pit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+      fake_root = tmp / "root"
+      (fake_root / "build").mkdir(parents=True)
+      base_env = {k: v for k, v in os.environ.items() if k != "ALIEN_DIR"}
+      rows = [
+          ("env", {**base_env, "ALIEN_DIR": str(env_alien)}, env_alien),
+          ("default", base_env, default_alien),
+      ]
+      for name, env, expected_dir in rows:
+        def fake_run(cmd, **kw):
+          (fake_root / "build" / "pit_pele_eng_report.json").write_text(
+              json.dumps({"summary": {"score_bps": 10000}}), encoding="utf-8")
+          return types.SimpleNamespace(returncode=0, stdout="")
+
+        with self.subTest(alien_dir=name), \
+            mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.object(auto_improve, "DEFAULT_ALIEN_DIR", default_alien), \
+            mock.patch.object(auto_improve, "ROOT", fake_root), \
+            mock.patch.object(auto_improve, "_alien_pit_bin", return_value=str(pit_bin)), \
+            mock.patch.object(auto_improve.proc_tree, "run", side_effect=fake_run) as run_mock:
+          res = auto_improve.run_alien_pit_gate(min_score=9500)
+        cmd = run_mock.call_args[0][0]
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["summary"], {"score_bps": 10000})
+        self.assertIn("9500", cmd)
+        self.assertTrue(any(str(expected_dir / "lib") in part for part in cmd), (name, cmd))
+        other = default_alien if name == "env" else env_alien
+        self.assertFalse(any(str(other / "lib") in part for part in cmd), (name, cmd))
+
   def test_deepseek_defaults_wire_format_pricing_and_live_cmd(self):
     # Provider auto-detection chooses DeepSeek when DEEPSEEK_API_KEY is set
     key, model, url, interval = run_local.resolve_provider_defaults(
