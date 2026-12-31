@@ -40,6 +40,13 @@ class PeleCalcMCPTests(unittest.TestCase):
     lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
     self.assertEqual(len(lines), 3)
     self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "aikit-pele-calc-mcp")
+    # The initialize result publishes call-pacing guidance so a client can put it
+    # in its prompt without spending a tools/list round trip or an extra call.
+    guidance = lines[0]["result"]["instructions"]
+    self.assertIsInstance(guidance, str)
+    self.assertGreater(len(guidance), 100)
+    for needle in ("SAME turn", "parallel", "batch=[", "eng_verify_numbers", "never repeat"):
+      self.assertIn(needle.lower(), guidance.lower())
     names = {t["name"] for t in lines[1]["result"]["tools"]}
     self.assertEqual(len(names), 12)
     self.assertIn("eng_beam_simply_supported", names)

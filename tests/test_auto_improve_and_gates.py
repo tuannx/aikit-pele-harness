@@ -411,6 +411,20 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertIn("identical arguments", system_block)
     self.assertIn("{mcp}", system_block)
 
+  def test_serve_surfaces_mcp_server_instructions_guidance(self):
+    """MCP `initialize.instructions` must reach the system prompt (no extra call)."""
+    serve_src = Path(os.path.join(ROOT, "serve.py")).read_text(encoding="utf-8")
+    self.assertIn('result.get("instructions")', serve_src)
+    # Both MCP transports record the server's guidance during the handshake.
+    self.assertEqual(
+        serve_src.count("_server_instructions(await self.initialize())"), 2)
+    # The guidance is appended in direct mode and in catalog mode alike.
+    self.assertIn("MCP_DIRECT + self.guidance_prompt()", serve_src)
+    self.assertIn('MCP_CATALOG.format(catalog=self.catalog) + self.guidance_prompt()', serve_src)
+    self.assertIn("MCP_GUIDANCE.format(guidance=self.guidance)", serve_src)
+    calc_src = Path(os.path.join(ROOT, "tools", "pele_calc_mcp.py")).read_text(encoding="utf-8")
+    self.assertIn('"instructions": INSTRUCTIONS', calc_src)
+
   def test_pele_improve_loop_keep_discard_and_prompt(self):
     import pele_improve_loop  # noqa: E402
     base = {"gate_ok": True, "py_pit_bps": 9000, "live_pele": {"mean_score": 1.0, "total_calls": 18}}
