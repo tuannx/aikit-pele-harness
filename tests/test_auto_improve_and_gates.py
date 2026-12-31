@@ -904,6 +904,26 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(url, "")
     self.assertIn("tony-aikit", note)
 
+  def test_pit_saturation_cache_fingerprint_and_16_modules(self):
+    import pele_improve_loop  # noqa: E402
+    from pathlib import Path
+    self.assertEqual(len(pele_improve_loop.AUTO_PIT_CASCADE), 16)
+    with tempfile.TemporaryDirectory() as td:
+      p = Path(td)
+      (p / "tools").mkdir()
+      (p / "tests").mkdir()
+      (p / "verify.py").write_text("x = 1\n", encoding="utf-8")
+      (p / "tools" / "py_pit.py").write_text("y = 2\n", encoding="utf-8")
+      (p / "tests" / "test_verify_paths.py").write_text("t1\n", encoding="utf-8")
+      (p / "tests" / "test_verify_formats.py").write_text("t2\n", encoding="utf-8")
+      fp1 = pele_improve_loop._pit_fingerprint(p, "verify.py")
+      (p / "verify.py").write_text("x = 2\n", encoding="utf-8")
+      fp2 = pele_improve_loop._pit_fingerprint(p, "verify.py")
+      self.assertNotEqual(fp1, fp2)
+      cpath = p / "pit_cache.json"
+      pele_improve_loop._save_pit_cache({"verify.py": fp2}, cpath)
+      self.assertEqual(pele_improve_loop._load_pit_cache(cpath).get("verify.py"), fp2)
+
 
 if __name__ == "__main__":
   unittest.main()
