@@ -263,6 +263,46 @@ class PeleCalcMCPTests(unittest.TestCase):
     fire = pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "fire_astm_e119", "time_hours": 1.0})
     self.assertAlmostEqual(fire["temp_C"], 923.556755, places=3)
 
+  def test_cooling_reverse_solves_mass_flow_from_load(self):
+    # A task states the load and the temperature difference, not the flow:
+    # the same single call must return the flow instead of leaving the model
+    # to hand-roll Q / (cp * dT) in bash.
+    fwd = pele_calc_mcp.eng_mep_hydraulics_cooling({
+        "mode": "cooling", "mass_flow_kg_s": 12.0, "cp_kJ_kgK": 4.186,
+        "delta_T_K": 6.0, "density_kg_m3": 998.2,
+    })
+    rev = pele_calc_mcp.eng_mep_hydraulics_cooling({
+        "mode": "cooling", "sensible_cooling_kW": fwd["sensible_cooling_kW"],
+        "cp_kJ_kgK": 4.186, "delta_T_K": 6.0, "density_kg_m3": 998.2,
+    })
+    self.assertAlmostEqual(rev["mass_flow_kg_s"], 12.0, places=9)
+    self.assertAlmostEqual(rev["sensible_cooling_kW"], fwd["sensible_cooling_kW"], places=9)
+    self.assertAlmostEqual(rev["volumetric_flow_L_s"], fwd["volumetric_flow_L_s"], places=9)
+    self.assertAlmostEqual(rev["volumetric_flow_gpm"], fwd["volumetric_flow_gpm"], places=9)
+    self.assertAlmostEqual(fwd["mass_flow_kg_s"], 12.0, places=9)
+    # 1 kW / (1.005 kJ/kgK * 10 K) = 0.099502... kg/s with the default air cp
+    air = pele_calc_mcp.eng_mep_hydraulics_cooling({
+        "mode": "cooling", "sensible_cooling_kW": 1.0, "delta_T_K": 10.0,
+    })
+    self.assertAlmostEqual(air["mass_flow_kg_s"], 1.0 / 10.05, places=9)
+    # The reverse solve is undefined at delta_T_K == 0 and the error names the fix.
+    with self.assertRaisesRegex(ValueError, "delta_T_K must be > 0"):
+      pele_calc_mcp.eng_mep_hydraulics_cooling({
+          "mode": "cooling", "sensible_cooling_kW": 5.0, "delta_T_K": 0.0,
+      })
+    # Neither load nor flow: an actionable error, never a bare KeyError.
+    with self.assertRaisesRegex(ValueError, "mass_flow_kg_s, or sensible_cooling_kW"):
+      pele_calc_mcp.eng_mep_hydraulics_cooling({"mode": "cooling", "delta_T_K": 8.0})
+    # Giving the flow still wins (unchanged forward behaviour) and the new key
+    # is present in both directions.
+    self.assertIn("mass_flow_kg_s", fwd)
+    both = pele_calc_mcp.eng_mep_hydraulics_cooling({
+        "mode": "cooling", "mass_flow_kg_s": 2.0, "sensible_cooling_kW": 999.0,
+        "delta_T_K": 10.0,
+    })
+    self.assertAlmostEqual(both["mass_flow_kg_s"], 2.0, places=9)
+    self.assertAlmostEqual(both["sensible_cooling_kW"], 2.0 * 1.005 * 10.0, places=9)
+
   def test_rul_broadcast_shim_and_pack_json_alignment(self):
     pack = json.load(open(os.path.join(ROOT, "packs", "pele-engineering-pack.json")))
     self.assertEqual(pack["format"], 1)
