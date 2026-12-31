@@ -106,6 +106,9 @@ def parse_review_verdict(text: str) -> tuple[bool, str]:
   return False, f"{verdict or 'REJECT'}: {issues or summary}"[:200]
 
 
+MAX_REVIEW_CHARS = 40_000
+
+
 def run_independent_review(
     wt_dir: Path,
     role: str,
@@ -118,6 +121,8 @@ def run_independent_review(
     key_env: str,
 ) -> tuple[bool, str]:
   """Runs a fresh, read-only independent reviewer alien-harness agent on the candidate diff."""
+  if len(diff_patch) > MAX_REVIEW_CHARS:  # never let a part go unseen
+    return False, f"diff too long to review in full ({len(diff_patch)} > {MAX_REVIEW_CHARS} characters)"
   prompt = (
       "You are an INDEPENDENT READ-ONLY CODE REVIEWER for aikit-pele-harness.\n"
       f"Author role: {role}\n"
@@ -128,7 +133,7 @@ def run_independent_review(
       "2. Zero secrets, zero competition data, zero edits to taskbridge.py, decision-record.json, "
       "or verified README competition tables.\n"
       "3. Clean, minimal, maintainable diff.\n\n"
-      f"```diff\n{diff_patch[:12000]}\n```\n\n"
+      f"```diff\n{diff_patch}\n```\n\n"
       "Respond ONLY with a single JSON object (no extra prose):\n"
       '{"verdict": "APPROVE" or "REQUEST_CHANGES", "summary": "<1 sentence>", "blocking_issues": []}'
   )
@@ -677,6 +682,7 @@ def main(argv=None):
       print(f"[pele-loop] worktree add failed: {add.stderr.strip()[:200]}", file=sys.stderr)
       break
 
+    base = _git("rev-parse", branch).stdout.strip()
     started = time.monotonic()
     decision_keep = False
     reason = ""
@@ -706,9 +712,7 @@ def main(argv=None):
             ame = ev.get("assistantMessageEvent") or {}
             if ame.get("type") == "text_end":
               agent_reply = str(ame.get("content", ""))[:240]
-      diff_names = subprocess.run(["git", "-C", str(wt_dir), "diff", "--name-only"], capture_output=True, text=True)
-      changed = [ln.strip() for ln in diff_names.stdout.splitlines() if ln.strip()]
-      diff_patch = subprocess.run(["git", "-C", str(wt_dir), "diff"], capture_output=True, text=True).stdout
+      changed, diff_patch, tree = auto_improve.collect_changes(wt_dir, base)
       taints = auto_improve.check_verifier_taint(changed, diff_patch)
 
       cand_live = None
@@ -737,15 +741,13 @@ def main(argv=None):
             decision_keep = False
             reason = f"independent reviewer rejected: {review_summary}"
         if decision_keep:
-          subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], check=True)
           commit_title = f"improve({role}): {reason}"
           commit_msg = commit_title
           if review_summary:
             commit_msg += f"\n\nReviewed-by: alien-harness-independent-reviewer ({review_summary})"
-          subprocess.run(
-              ["git", "-C", str(wt_dir), "commit", "-m", commit_msg],
-              check=True, capture_output=True, text=True,
-          )
+          commit = _git("commit-tree", tree, "-p", base, "-m", commit_msg)
+          commit.check_returncode()
+          _git("update-ref", f"refs/heads/{branch}", commit.stdout.strip()).check_returncode()
           if args.pr_merge_repo:
             pr_body = (
                 f"## Autonomous PELE Harness Improvement (Round {r_idx}, `{role}`)\n\n"
