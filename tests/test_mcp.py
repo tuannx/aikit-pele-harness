@@ -22,10 +22,11 @@ from local_session import LocalSession  # noqa: E402
 class FakeMCP:
   """A tiny in-memory Streamable-HTTP MCP server for the gateway to call."""
 
-  def __init__(self, tools, fail=False, page_size=100):
+  def __init__(self, tools, fail=False, page_size=100, instructions=None):
     self.tools = tools
     self.fail = fail
     self.page_size = page_size
+    self.instructions = instructions
     self.requests = []
     self.calls = []
 
@@ -45,6 +46,8 @@ class FakeMCP:
           "capabilities": {},
           "serverInfo": {"name": "fake", "version": "1"},
       }
+      if self.instructions is not None:
+        result["instructions"] = self.instructions
     elif method == "tools/list":
       cursor = int((message.get("params") or {}).get("cursor") or 0)
       page = self.tools[cursor:cursor + self.page_size]
@@ -469,6 +472,80 @@ class MCPGatewayTests(unittest.IsolatedAsyncioTestCase):
     self.assertIn("mcp_call", names[1])
     self.assertIn("Call mcp_find", requests[1]["messages"][0]["content"])
     self.assertEqual(fake.calls, [("lookup", {"query": "beam"})])
+
+
+  async def test_server_instructions_become_usage_guidance_in_the_prompt(self):
+    fake = FakeMCP([tool_schema()], instructions="  Batch calls;   never repeat. ")
+    session = FakeSession({"http://fake/docs": fake})
+    gateway = serve.MCPGateway(session)
+    prompt = await gateway.connect()
+    self.assertEqual(gateway.guidance, "- docs: Batch calls; never repeat.")
+    self.assertEqual(
+        gateway.guidance_prompt(),
+        serve.MCP_GUIDANCE.format(guidance=gateway.guidance))
+    self.assertIn(gateway.guidance, prompt)
+    self.assertIn(gateway.guidance, gateway.catalog_prompt())
+
+  async def test_no_guidance_prompt_when_servers_publish_none(self):
+    session = FakeSession({"http://fake/docs": FakeMCP([tool_schema()])})
+    gateway = serve.MCPGateway(session)
+    await gateway.connect()
+    self.assertEqual(gateway.guidance, "")
+    self.assertEqual(gateway.guidance_prompt(), "")
+
+  async def test_guidance_budget_is_inclusive_and_drops_blocks_that_overflow(self):
+    first = FakeMCP([tool_schema()], instructions="first rule")
+    second = FakeMCP([tool_schema()], instructions="second rule")
+    block_one = "- one: first rule"
+    block_two = "- two: second rule"
+    exact = len(block_one) + len(block_two)
+
+    def gateway_for():
+      session = FakeSession(
+          {"http://fake/one": first, "http://fake/two": second})
+      return session, serve.MCPGateway(session)
+
+    _, fits = gateway_for()
+    with mock.patch.object(serve, "SERVER_GUIDANCE_TOTAL", exact):
+      await fits.connect()
+    self.assertEqual(fits.guidance, f"{block_one}\n{block_two}")
+
+    _, tight = gateway_for()
+    with mock.patch.object(serve, "SERVER_GUIDANCE_TOTAL", exact - 1):
+      prompt = await tight.connect()
+    self.assertEqual(tight.guidance, block_one)
+    self.assertNotIn(block_two, prompt)
+    self.assertNotIn("second rule", prompt)
+
+  async def test_direct_mode_limits_are_inclusive_at_the_exact_boundary(self):
+    def gateway_for():
+      session = FakeSession({"http://fake/docs": FakeMCP([tool_schema()])})
+      return serve.MCPGateway(session)
+
+    measured = gateway_for()
+    await measured.connect()
+    chars = len(json.dumps(measured.functions))
+    count = len(measured.functions)
+
+    exact = gateway_for()
+    with mock.patch.object(serve, "DIRECT_MCP_CHARS", chars):
+      await exact.connect()
+    self.assertEqual(exact.mode, "direct")
+
+    over = gateway_for()
+    with mock.patch.object(serve, "DIRECT_MCP_CHARS", chars - 1):
+      await over.connect()
+    self.assertEqual(over.mode, "catalog")
+
+    tools_exact = gateway_for()
+    with mock.patch.object(serve, "MAX_TOOLS", len(serve.TOOLS) + count):
+      await tools_exact.connect()
+    self.assertEqual(tools_exact.mode, "direct")
+
+    tools_over = gateway_for()
+    with mock.patch.object(serve, "MAX_TOOLS", len(serve.TOOLS) + count - 1):
+      await tools_over.connect()
+    self.assertEqual(tools_over.mode, "catalog")
 
 
 class MCPResultRenderingTests(unittest.IsolatedAsyncioTestCase):
