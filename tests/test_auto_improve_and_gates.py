@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -558,6 +559,126 @@ class WorkflowAndGateTests(unittest.TestCase):
       run_local.mcp_servers_from_env('{"name": "a"}')
     with self.assertRaises(ValueError):
       run_local.mcp_servers_from_env("[1, 2]")
+
+  def test_run_local_main_body_in_process_with_fake_serve(self):
+    """Kills surviving main()-body mutants in run_local.py lines 130-148.
+
+    Runs main() in-process with a fake `serve` module so nothing touches the
+    network: pins dirs_exist_ok=True (copytree merge), the timeout minutes->seconds
+    arithmetic, the verify banner flag, the mcp_servers line join, flush=True on
+    every banner/stop print, and the `final_message or ""` fallback.
+    """
+
+    def make_task(root):
+      task = os.path.join(root, "task")
+      os.makedirs(os.path.join(task, "data"))
+      with open(os.path.join(task, "data", "input.txt"), "w", encoding="utf-8") as fh:
+        fh.write("from-task")
+      with open(os.path.join(task, "instruction.md"), "w", encoding="utf-8") as fh:
+        fh.write("work in {workdir}")
+      return task
+
+    def run_main(argv, solve):
+      sessions = []
+      fake_serve = types.ModuleType("serve")
+
+      async def _solve(session):
+        sessions.append(session)
+        solve(session)
+
+      fake_serve.solve = _solve
+      prints = []
+
+      def fake_print(*a, **kw):
+        prints.append((a, kw))
+
+      with mock.patch.dict(sys.modules, {"serve": fake_serve}), \
+          mock.patch.object(sys, "argv", ["run_local.py"] + argv), \
+          mock.patch.dict(os.environ, {"GEMINI_API_KEY": "gm-test", "PELE_MCP_SERVERS": ""}), \
+          mock.patch("builtins.print", fake_print):
+        rc = run_local.main()
+      return rc, prints, sessions
+
+    def result_of(prints):
+      for a, _kw in prints:
+        if a and isinstance(a[0], str) and a[0].lstrip().startswith("{") and "final_message" in a[0]:
+          return json.loads(a[0])
+      raise AssertionError(f"no RESULT json printed: {prints!r}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      task = make_task(tmp)
+      # A pre-existing workdir whose data/ already exists: copytree must merge
+      # (kills bool_const True->False on `dirs_exist_ok=True` of line 131).
+      workdir = os.path.join(tmp, "wd")
+      os.makedirs(os.path.join(workdir, "data"))
+      with open(os.path.join(workdir, "data", "keep.txt"), "w", encoding="utf-8") as fh:
+        fh.write("keep")
+
+      with mock.patch.object(run_local.tempfile, "mkdtemp", lambda **kw: workdir):
+        rc, prints, sessions = run_main(
+            ["--task", task, "--provider", "gemini", "--timeout-min", "1",
+             "--max-calls", "7", "--mcp-server", "srv=echo hi", "--keep"],
+            lambda s: setattr(s, "final_message", "FINAL-ANSWER"),
+        )
+
+      self.assertEqual(rc, 0, prints)
+      self.assertEqual(len(sessions), 1)
+      session = sessions[0]
+      # 1 minute -> 60 seconds (kills binop Mult->Div on `int(args.timeout_min * 60)`).
+      self.assertEqual(session.limits, {"agent_timeout_sec": 60})
+      self.assertEqual(session.mcp_servers,
+                       [{"name": "srv", "command": "echo", "args": ["hi"]}])
+      self.assertIn(workdir, session.instruction)
+
+      banner = [p for p in prints if p[0] and isinstance(p[0][0], str) and p[0][0].startswith("task=")]
+      self.assertEqual(len(banner), 1, prints)
+      self.assertIn("verify=True", banner[0][0][0])
+      self.assertIn("max_calls=7", banner[0][0][0])
+      # flush=True on the banner (kills bool_const True->False on line 137).
+      self.assertIs(banner[0][1].get("flush"), True)
+
+      mcp_line = [p for p in prints if p[0] and p[0][0] == "mcp_servers=srv"]
+      self.assertEqual(len(mcp_line), 1, prints)
+      # flush=True on the mcp_servers line (line 139).
+      self.assertIs(mcp_line[0][1].get("flush"), True)
+
+      res = result_of(prints)
+      # A non-empty final_message survives (kills boolop Or->And on line 148).
+      self.assertEqual(res["final_message"], "FINAL-ANSWER")
+      self.assertIs(res["verify"], True)
+      self.assertIsNone(res["error"])
+      # dirs_exist_ok=True merged instead of clobbering/failing.
+      self.assertEqual(sorted(os.listdir(os.path.join(workdir, "data"))),
+                       ["input.txt", "keep.txt"])
+
+    with tempfile.TemporaryDirectory() as tmp:
+      task = make_task(tmp)
+      workdir = os.path.join(tmp, "wd2")
+
+      def boom(_session):
+        raise RuntimeError("boom")
+
+      rc, prints, sessions = run_main(
+          ["--task", task, "--provider", "gemini", "--no-verify", "--workdir", workdir],
+          boom,
+      )
+      self.assertEqual(rc, 1)
+      self.assertEqual(len(sessions), 1)
+
+      banner = [p for p in prints if p[0] and isinstance(p[0][0], str) and p[0][0].startswith("task=")]
+      self.assertEqual(len(banner), 1, prints)
+      self.assertIn("verify=False", banner[0][0][0])
+      stops = [p for p in prints if p[0] and p[0][0] == "agent loop stopped:"]
+      self.assertEqual(len(stops), 1, prints)
+      self.assertIn("RuntimeError: boom", stops[0][0][1])
+      # flush=True on the stop line (kills bool_const True->False on line 145).
+      self.assertIs(stops[0][1].get("flush"), True)
+      # No MCP servers configured => no mcp_servers= line.
+      self.assertFalse(any(p[0] and p[0][0] == "mcp_servers=" for p in prints), prints)
+
+      res = result_of(prints)
+      self.assertEqual(res["error"], "RuntimeError: boom")
+      self.assertEqual(res["final_message"], "")
 
   def test_serve_system_prompt_mandates_call_batching(self):
     """Pins the PELE call-efficiency guidance (parallel calls, batch args, no repeats)."""
