@@ -14,15 +14,17 @@ import ast
 import concurrent.futures
 import copy
 import json
-import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_tree  # noqa: E402
 
 BINOP_MUTATIONS = {
     ast.Add: ast.Sub,
@@ -160,19 +162,6 @@ def _copy_repo_for_worker(repo_root: Path, dest: Path):
   shutil.copytree(repo_root, dest, ignore=ignore, dirs_exist_ok=True)
 
 
-def _kill_process_group(pid: int) -> None:
-  """Kills an entire process group cleanly so mutated child/grandchild loops never orphan."""
-  try:
-    os.killpg(pid, signal.SIGKILL)
-  except ProcessLookupError:
-    pass
-  except PermissionError:
-    try:
-      os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-      pass
-
-
 def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
   proc = subprocess.Popen(
       test_cmd,
@@ -186,7 +175,7 @@ def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
     rc = proc.wait(timeout=timeout_sec)
     return "KILLED" if rc != 0 else "SURVIVED"
   except subprocess.TimeoutExpired:
-    _kill_process_group(proc.pid)
+    proc_tree.kill_tree(proc.pid)
     try:
       proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
@@ -194,7 +183,7 @@ def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
     return "TIMEOUT"
   finally:
     if proc.poll() is None:
-      _kill_process_group(proc.pid)
+      proc_tree.kill_tree(proc.pid)
 
 
 def classify_k_runs(statuses: list[str]) -> str:
@@ -251,6 +240,8 @@ def run_mutation_suite(
         "mutants": [],
     }
 
+  stop = threading.Event()
+
   def _eval_chunk(chunk):
     out = []
     with tempfile.TemporaryDirectory(prefix="py-pit-w-") as wtmp:
@@ -258,6 +249,8 @@ def run_mutation_suite(
       _copy_repo_for_worker(repo_root, wdir)
       wtarget = wdir / target_rel
       for m in chunk:
+        if stop.is_set():
+          break
         wtarget.write_text(m.mutated_source, encoding="utf-8")
         statuses = [_run_test_cmd(wdir, test_cmd, timeout_sec) for _ in range(max(1, k_runs))]
         label = classify_k_runs(statuses)
@@ -278,8 +271,12 @@ def run_mutation_suite(
   chunks = [mutants[i::worker_count] for i in range(worker_count)]
   results = []
   with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
-    for part in pool.map(_eval_chunk, chunks):
-      results.extend(part)
+    try:
+      for part in pool.map(_eval_chunk, chunks):
+        results.extend(part)
+    except BaseException:
+      stop.set()  # leaving the pool waits for the workers: let them finish only the current mutant
+      raise
   results.sort(key=lambda r: r["id"])
 
   killed = sum(1 for r in results if r["stability"] == "KILLED_CONFIRMED" and r["status"] == "KILLED")
@@ -391,4 +388,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+  proc_tree.exit_on_signals()
   sys.exit(main())

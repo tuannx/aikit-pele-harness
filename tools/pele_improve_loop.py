@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import auto_improve  # noqa: E402
 import colab_batch  # noqa: E402
+import proc_tree  # noqa: E402
 import py_pit  # noqa: E402
 
 ROLES = ("conservative-repair", "independent-exploration", "adversarial-audit")
@@ -124,10 +125,10 @@ def run_independent_review(
         auto_improve._alien_harness_bin(), wt_dir, db,
         provider, model, api_dialect, eff_base, key_env,
     )
-    proc = subprocess.run(
+    proc = proc_tree.run(
         cmd,
         input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-        capture_output=True, text=True, timeout=180,
+        timeout=180,
     )
     for ln in proc.stdout.splitlines():
       try:
@@ -387,7 +388,7 @@ def run_live_pele_mini_bench(repo_dir: Path, model: str, tasks: tuple[str, ...])
     with tempfile.NamedTemporaryFile(prefix=f"pele-loop-{task_name}-", suffix=".json", delete=False) as tf:
       out_path = tf.name
     try:
-      proc = subprocess.run(
+      proc = proc_tree.run(
           [
               py, str(repo_dir / "run_local.py"),
               "--provider", "deepseek", "--model", model,
@@ -396,8 +397,7 @@ def run_live_pele_mini_bench(repo_dir: Path, model: str, tasks: tuple[str, ...])
               "--mcp-server", f"pele-calc={py} {repo_dir / 'tools' / 'pele_calc_mcp.py'}",
               "--out", out_path,
           ],
-          cwd=str(repo_dir),
-          capture_output=True, text=True, timeout=240,
+          cwd=str(repo_dir), timeout=240,
       )
       data = json.loads(Path(out_path).read_text()) if os.path.isfile(out_path) and os.path.getsize(out_path) > 0 else {}
     finally:
@@ -428,9 +428,9 @@ def measure_worktree(
 ) -> dict:
   """Measures deterministic gates, py_pit(pit_target), and optional live PELE public bench."""
   py = str(ROOT / ".venv" / "bin" / "python") if (ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
-  gate_rc = subprocess.run(
+  gate_rc = proc_tree.run(
       [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
-      cwd=str(repo_dir), capture_output=True, text=True, timeout=120,
+      cwd=str(repo_dir), timeout=120,
   ).returncode
   target_rel = pit_target if pit_target in PIT_TARGETS else "verify.py"
   test_files = PIT_TARGETS[target_rel]
@@ -590,10 +590,10 @@ def main(argv=None):
             auto_improve._alien_harness_bin(), wt_dir, db,
             args.provider, args.model, args.api_dialect, eff_base, key_env,
         )
-        proc = subprocess.run(
+        proc = proc_tree.run(
             cmd,
             input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-            capture_output=True, text=True, timeout=420,
+            timeout=420,
         )
         for ln in proc.stdout.splitlines():
           try:
@@ -705,4 +705,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+  proc_tree.exit_on_signals()
   sys.exit(main())

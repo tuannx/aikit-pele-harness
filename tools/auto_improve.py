@@ -46,6 +46,7 @@ MAX_EMPIRICAL_ROUNDS = 5  # alienlang/alien 5-round empirical short-circuit rule
 sys.path.insert(0, str(ROOT / "tools"))
 import pele_calc_mcp  # noqa: E402
 import pre_push_gate  # noqa: E402
+import proc_tree  # noqa: E402
 import py_pit  # noqa: E402
 
 
@@ -108,7 +109,7 @@ def _run_alien_harness_rpc(commands: list[str], trust_repo_hooks: bool = False) 
     cmd = [ah, "--mode", "rpc", "--workspace", str(ROOT), "--db", db]
     if trust_repo_hooks:
       cmd.append("--trust-repo-hooks")
-    proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=45)
+    proc = proc_tree.run(cmd, input=payload, timeout=45)
   replies = []
   for line in proc.stdout.splitlines():
     try:
@@ -274,7 +275,7 @@ def run_alien_pit_gate(min_score: int = 9000) -> dict:
       "--json", str(out_json),
       "--md", str(out_md),
   ]
-  proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=180)
+  proc = proc_tree.run(cmd, cwd=str(ROOT), timeout=180)
   report = json.loads(out_json.read_text()) if out_json.is_file() else {}
   return {
       "status": "PASS" if proc.returncode == 0 else "FAIL",
@@ -546,10 +547,10 @@ def run_live_worktree_round(
       cmd = build_alien_harness_live_cmd(
           ah, wt_dir, db, provider, model, api_dialect, eff_base, key_env,
       )
-      proc = subprocess.run(
+      proc = proc_tree.run(
           cmd,
           input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-          capture_output=True, text=True, timeout=600,
+          timeout=600,
       )
     diff = subprocess.run(["git", "-C", str(wt_dir), "diff", "--name-only"], capture_output=True, text=True)
     changed = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
@@ -674,4 +675,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+  proc_tree.exit_on_signals()
   sys.exit(main())
