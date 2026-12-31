@@ -107,7 +107,9 @@ jobs:
           else
             base="${{ github.event.before }}"; head="${{ github.sha }}"
             if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-              base=$(git rev-list --max-parents=0 "$head" | tail -1)
+              # manual run, new branch or force push: compare with main, or on main with the previous commit
+              base=$(git merge-base "$head" origin/main)
+              [ "$base" != "$head" ] || base=$(git rev-parse "$head^")
             fi
           fi
           echo "BASE_SHA=$base" >> "$GITHUB_ENV"; echo "HEAD_SHA=$head" >> "$GITHUB_ENV"
@@ -130,7 +132,7 @@ jobs:
           echo "verdict=$verdict (cli exit $code)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: { name: arcade-attest-evidence, path: .attest-out/, if-no-files-found: ignore, retention-days: 7 }
+        with: { name: arcade-attest-evidence, path: .attest-out/, include-hidden-files: true, if-no-files-found: error, retention-days: 7 }
       - name: Enforce
         if: always()
         run: |
