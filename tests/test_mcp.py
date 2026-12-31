@@ -235,6 +235,86 @@ class MCPGatewayTests(unittest.IsolatedAsyncioTestCase):
         ["_3d__lookup"],
     )
 
+  async def test_server_specs_need_a_non_empty_string_url_or_command(self):
+    fake = FakeMCP([tool_schema()])
+    for spec in ({"name": "blank", "url": ""},
+                 {"name": "numeric", "url": 123},
+                 {"name": "badcmd", "command": 123}):
+      session = FakeSession({"http://fake/docs": fake})
+      session.mcp_servers = [spec]
+      gateway = serve.MCPGateway(session)
+      prompt = await gateway.connect()
+      self.assertEqual(prompt, "", spec)
+      self.assertEqual(gateway.mode, "none", spec)
+      self.assertEqual(gateway.by_name, {}, spec)
+      self.assertEqual(session.logs, [], spec)
+
+  async def test_discovery_budget_shrinks_to_one_second_near_wrap_up(self):
+    fake = FakeMCP([tool_schema()])
+    session = FakeSession({"http://fake/docs": fake})
+    session.time_left = lambda: 0.5
+    gateway = serve.MCPGateway(session)
+    real_wait_for = asyncio.wait_for
+    timeouts = []
+
+    async def spy(awaitable, timeout=None):
+      timeouts.append(timeout)
+      return await real_wait_for(awaitable, timeout)
+
+    with mock.patch.object(serve, "MCP_CONNECT_SEC", 30.0), \
+        mock.patch.object(serve.asyncio, "wait_for", new=spy):
+      await gateway.connect()
+    self.assertEqual(len(timeouts), 1)
+    self.assertGreater(timeouts[0], 0.0)
+    self.assertLessEqual(timeouts[0], 1.0)
+    self.assertEqual(gateway.mode, "direct")
+
+  async def test_discovery_stops_when_the_time_budget_is_exactly_exhausted(self):
+    fake = FakeMCP([tool_schema()])
+    session = FakeSession({"http://fake/docs": fake})
+    gateway = serve.MCPGateway(session)
+    clock = mock.Mock(side_effect=[100.0, 100.0 + serve.MCP_CONNECT_SEC])
+    with mock.patch.object(serve, "time", SimpleNamespace(monotonic=clock)):
+      prompt = await gateway.connect()
+    self.assertEqual(prompt, "")
+    self.assertEqual(gateway.by_name, {})
+    self.assertEqual(gateway.mode, "none")
+    self.assertTrue(
+        any("time budget exhausted" in line for line in session.logs),
+        session.logs)
+    self.assertFalse(any("timed out" in line for line in session.logs))
+    self.assertEqual(fake.requests, [])
+
+  async def test_tool_schema_without_a_type_is_wrapped_as_an_object_schema(self):
+    tools = [
+        {"name": "schemaless", "description": "No declared type",
+         "inputSchema": {"properties": {"x": {"type": "string"}}}},
+        tool_schema("typed"),
+    ]
+    session = FakeSession({"http://fake/docs": FakeMCP(tools)})
+    gateway = serve.MCPGateway(session)
+    await gateway.connect()
+    params = {spec["function"]["name"]: spec["function"]["parameters"]
+              for spec in gateway.tool_specs()}
+    self.assertEqual(params["docs__schemaless"]["type"], "object")
+    self.assertEqual(params["docs__schemaless"]["properties"],
+                     {"x": {"type": "string"}})
+    self.assertEqual(params["docs__typed"]["type"], "object")
+    self.assertEqual(params["docs__typed"]["required"], ["query"])
+
+  async def test_tool_description_falls_back_to_the_original_name(self):
+    tools = [
+        tool_schema("described", "Look up a document."),
+        {"name": "bare", "inputSchema": {"type": "object", "properties": {}}},
+    ]
+    session = FakeSession({"http://fake/docs": FakeMCP(tools)})
+    gateway = serve.MCPGateway(session)
+    await gateway.connect()
+    described = {spec["function"]["name"]: spec["function"]["description"]
+                 for spec in gateway.tool_specs()}
+    self.assertEqual(described["docs__described"], "Look up a document.")
+    self.assertEqual(described["docs__bare"], "bare")
+
   async def test_mcp_tool_call_is_bounded_by_remaining_task_time(self):
     session = FakeSession({"http://fake/docs": FakeMCP([tool_schema()])})
     gateway = serve.MCPGateway(session)
