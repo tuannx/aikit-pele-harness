@@ -377,6 +377,69 @@ class PyPitTests(unittest.TestCase):
         self.assertIn(str(root / "tools" / "pele_calc_mcp.py"), spec, (arm, mcp_mode))
       self.assertEqual(captured["env"].get("DIRECT_MCP_CHARS"), want_chars, (arm, mcp_mode))
 
+  def test_run_paired_bench_run_one_failure_paths_table(self):
+    import json
+    import subprocess
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+    # Pins every failure branch of _run_one:
+    # - capture_output/text must stay True (else proc.stderr is None and the
+    #   error tail would explode),
+    # - `isfile(out) and getsize(out) > 0`: an EMPTY out file must not be parsed
+    #   and a MISSING out file must stay tolerated (Or-mutation raises),
+    # - `data.get("error") or (stderr tail if rc != 0 and not data else None)`:
+    #   payload error wins, empty payload falls back to the stderr tail,
+    # - `tokens.get(k) or 0`: absent/zeroed token keys must coerce to 0 (the
+    #   And-mutation yields int(None) -> TypeError),
+    # - the temp out file is always unlinked afterwards.
+    long_stderr = "E" * 280 + "-tail"
+    payload_err = {"grade": {"score": 0.5, "checks": {"c1": False, "c2": True}}, "tokens": {}, "error": "boom"}
+    cases = [
+        # name, rc, out_mode, payload, stderr, want_err, want_score, want_failed, want_calls, want_inp, want_cac
+        ("empty_out_file_uses_stderr_tail", 1, "empty", None, long_stderr, long_stderr[-240:], 0.0, [], 0, 0, 0),
+        ("missing_out_file_rc0_is_not_an_error", 0, "absent", None, "noise", None, 0.0, [], 0, 0, 0),
+        ("payload_error_field_wins", 0, "json", payload_err, "ignored", "boom", 0.5, ["c1"], 0, 0, 0),
+        ("nonzero_rc_with_payload_has_no_error", 3, "json",
+         {"grade": {"score": 0.25}, "tokens": {"calls": 2, "input": 1000}}, "stderr noise", None, 0.25, [], 2, 1000, 0),
+        ("zeroed_token_values_coerce_to_zero", 0, "json",
+         {"grade": {}, "tokens": {"input": 0, "cached": None}}, "", None, 0.0, [], 0, 0, 0),
+    ]
+    for name, rc, out_mode, payload, stderr, want_err, want_score, want_failed, want_calls, want_inp, want_cac in cases:
+      seen = {}
+
+      def fake_run(cmd, cwd, env, capture_output, text, timeout, _seen=seen, _rc=rc, _mode=out_mode, _payload=payload, _stderr=stderr):
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        _seen["out_path"] = out_path
+        _seen["capture_output"] = capture_output
+        _seen["text"] = text
+        if _mode == "empty":
+          out_path.write_text("", encoding="utf-8")
+        elif _mode == "json":
+          out_path.write_text(json.dumps(_payload), encoding="utf-8")
+        elif out_path.exists():
+          out_path.unlink()
+        return subprocess.CompletedProcess(cmd, _rc, "", _stderr)
+
+      with mock.patch.object(run_paired_bench.subprocess, "run", side_effect=fake_run):
+        row = run_paired_bench._run_one("v1", "beam-mini", "gemini-3.5-flash-lite", 15, "catalog", timeout_sec=30)
+      self.assertIs(seen["capture_output"], True, name)
+      self.assertIs(seen["text"], True, name)
+      self.assertEqual(row["rc"], rc, name)
+      self.assertEqual(row["score"], want_score, name)
+      self.assertEqual(row["failed"], want_failed, name)
+      self.assertEqual(row["calls"], want_calls, name)
+      self.assertEqual(row["input_tokens"], want_inp, name)
+      self.assertEqual(row["cached_tokens"], want_cac, name)
+      self.assertEqual(row["error"], want_err, name)
+      self.assertFalse(seen["out_path"].exists(), name)
+    # A launch failure (missing interpreter / bad cwd) must be recorded as an
+    # error row with the non-zero default rc, never crash the whole bench.
+    with mock.patch.object(run_paired_bench.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory")):
+      row = run_paired_bench._run_one("v1", "beam-mini", "gemini-3.5-flash-lite", 15, "catalog", timeout_sec=30)
+    self.assertEqual(row["rc"], 1)
+    self.assertEqual(row["score"], 0.0)
+    self.assertIn("subprocess launch failed", row["error"])
+
   def test_run_paired_bench_import_pins_tools_dir_at_sys_path_index_zero(self):
     import subprocess
     tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
