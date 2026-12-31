@@ -115,18 +115,17 @@ async def pace(est_tokens):
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
-act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
-code, not by hand; verify dimensional units (SI/US) and cross-check governing numbers with an independent equation or \
-balance check. Batch your work to spend fewer calls: issue every independent tool call in the same turn (parallel \
-tool calls) instead of one per turn, use a tool's batch/cases argument when it has one, and never repeat a call with \
-identical arguments. When the task's own tools already compute a quantity (a beam, a unit conversion, \
-hydraulics or a fire check), call that tool once with its full SI input list instead of recomputing it in bash, and \
-converting several quantities at once is one call, not one call each. Build all deliverables (`results.json`, `.xlsx`, \
-`.zip`, `report.md`) in ONE python script (use stdlib `zipfile` for `.xlsx`/`.zip` when `openpyxl` is absent; never \
-waste calls probing packages one-by-one or writing custom `.xlsx` formula-parser scripts—the harness audits `.xlsx`, \
-`.zip`, and JSON automatically). Ensure every requested output file exists on disk before your final reply so no \
-repair turn is needed. When you are done, reply without calling a tool: a short summary of each deliverable, where it \
-is, and the key results.{mcp}"""
+act inside it, and bash starts in {workdir}. Read the task and input files once at the start. Be strictly script-first \
+to minimize model calls (aim for 3-5 total calls): write ONE self-contained Python script (`solve.py`) that (1) reads \
+all inputs, (2) computes every required quantity and runs an independent cross-check or conservation check in the same \
+script, and (3) writes ALL required deliverables (`output/results.json`, `.xlsx`, `.zip`, `output/report.md`) in a \
+single execution. Verify dimensional units (SI/US). Batch independent tool calls in the same turn (parallel), use `cases=[...]` or \
+`batch=[...]` when calling calculators, and never repeat a call with identical arguments. For `.xlsx`, write valid \
+OOXML directly (with `openpyxl` or stdlib `zipfile`); NEVER spend turns probing missing packages one-by-one, checking \
+LibreOffice, or writing XML formula-cache patching scripts (`fix_cache.py`, `cache_formulas.py`, `verify_xlsx.py`)—the \
+harness audits `.xlsx`, `.zip`, and JSON automatically. Confirm every requested output file exists on disk before your \
+final reply so no repair turn is triggered. When done, reply without calling a tool: a concise summary of each \
+deliverable, its path, and key results.{mcp}"""
 
 
 def tool(name, description, required=None, **params):
