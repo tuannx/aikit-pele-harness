@@ -1246,6 +1246,141 @@ class WorkflowAndGateTests(unittest.TestCase):
         self.assertTrue(kw.get("capture_output"))
         self.assertTrue(kw.get("text"))
 
+  def test_run_py_pit_gate_default_signature_and_kwargs(self):
+    """Kills int_const k_runs 1->0 (and pins the other literal kwargs) in run_py_pit_gate."""
+    captured = {}
+
+    def fake_suite(**kw):
+      captured.update(kw)
+      return {"verdict": "PASS", "score_bps": 9000}
+
+    with mock.patch.object(auto_improve.py_pit, "run_mutation_suite", side_effect=fake_suite):
+      out = auto_improve.run_py_pit_gate()
+    self.assertEqual(out, {"verdict": "PASS", "score_bps": 9000})
+    self.assertEqual(captured.get("target_rel"), "verify.py")
+    self.assertEqual(captured.get("k_runs"), 1)
+    self.assertEqual(captured.get("max_mutants"), 0)
+    self.assertEqual(captured.get("jobs"), 4)
+    self.assertEqual(captured.get("timeout_sec"), 20.0)
+    self.assertEqual(captured.get("repo_root"), auto_improve.ROOT)
+    self.assertTrue(str(captured.get("test_cmd")).endswith(
+        "-m unittest tests/test_verify_paths.py tests/test_verify_formats.py"))
+
+  def test_run_alien_pit_gate_skip_guard_and_existing_build_dir(self):
+    """Kills boolop And->Or on the binary guard and bool_const exist_ok=True->False on mkdir."""
+    with tempfile.TemporaryDirectory() as td:
+      troot = Path(td) / "root"
+      (troot / "build").mkdir(parents=True)  # pre-existing build/: exist_ok must stay True
+      alien_dir = Path(td) / "alien"
+      alien_dir.mkdir()
+      pit = Path(td) / "alien-pit"
+      pit.write_text("#!/bin/sh\n")
+      alien_bin = alien_dir / "build" / "alien"
+      calls = []
+
+      def fake_run(cmd, **kw):
+        calls.append((list(cmd), kw))
+        return types.SimpleNamespace(returncode=0, stdout="")
+
+      with mock.patch.object(auto_improve, "ROOT", troot), \
+          mock.patch.object(auto_improve, "_alien_pit_bin", return_value=str(pit)), \
+          mock.patch.object(auto_improve.proc_tree, "run", side_effect=fake_run), \
+          mock.patch.dict(os.environ, {"ALIEN_DIR": str(alien_dir)}):
+        # alien-pit present but alien binary absent -> must SKIP without running anything.
+        self.assertEqual(auto_improve.run_alien_pit_gate()["status"], "SKIP")
+        self.assertEqual(calls, [])
+        alien_bin.parent.mkdir(parents=True)
+        alien_bin.write_text("#!/bin/sh\n")
+        out = auto_improve.run_alien_pit_gate()
+      self.assertEqual(out["status"], "PASS")
+      self.assertEqual(out["returncode"], 0)
+      self.assertEqual(out["summary"], {})
+      self.assertEqual(len(calls), 1)
+      cmd, kw = calls[0]
+      self.assertEqual(cmd[0], str(pit))
+      self.assertEqual(cmd[1], "run")
+      self.assertEqual(kw.get("cwd"), str(troot))
+
+  def test_run_alien_pit_gate_skips_when_pit_bin_missing(self):
+    """Reverse And->Or edge: alien binary present, alien-pit absent -> still SKIP."""
+    with tempfile.TemporaryDirectory() as td:
+      troot = Path(td) / "root"
+      troot.mkdir()
+      alien_dir = Path(td) / "alien"
+      alien_bin = alien_dir / "build" / "alien"
+      alien_bin.parent.mkdir(parents=True)
+      alien_bin.write_text("#!/bin/sh\n")
+      calls = []
+
+      def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return types.SimpleNamespace(returncode=0, stdout="")
+
+      with mock.patch.object(auto_improve, "ROOT", troot), \
+          mock.patch.object(auto_improve, "_alien_pit_bin", return_value=str(Path(td) / "no-pit")), \
+          mock.patch.object(auto_improve.proc_tree, "run", side_effect=fake_run), \
+          mock.patch.dict(os.environ, {"ALIEN_DIR": str(alien_dir)}):
+        out = auto_improve.run_alien_pit_gate()
+      self.assertEqual(out["status"], "SKIP")
+      self.assertEqual(calls, [])
+
+  def test_build_tthe_proposals_py_survivors_and_ice_ranking(self):
+    """Kills boolop Or->And on `survivors or []` and Div->Mult on round(9 * 9 / 2, 1)."""
+    audit = {
+        "py_pit_verify": {"survivors": [
+            {"line": 12, "kind": "compare", "description": "LtE->Lt"},
+            {"line": 34, "kind": "boolop", "description": "And->Or"},
+        ]},
+        "alien_pit": {"summary": {"survived": 3, "score_bps": 9100}},
+    }
+    props = auto_improve.build_tthe_proposals(audit)
+    py_props = [p for p in props if p["title"].startswith("Kill 2 surviving py_pit")]
+    self.assertEqual(len(py_props), 1)
+    py_p = py_props[0]
+    self.assertEqual(py_p["role"], "conservative-repair")
+    self.assertEqual(py_p["ice"], 40.5)
+    self.assertEqual(py_p["evidence"], ["L12 compare LtE->Lt", "L34 boolop And->Or"])
+    self.assertEqual(py_p["tier"], "Tier-3")
+    alien_props = [p for p in props if p["title"].startswith("Kill 3 surviving alien-pit")]
+    self.assertEqual(len(alien_props), 1)
+    self.assertEqual(alien_props[0]["ice"], 40.5)
+    self.assertEqual(alien_props[0]["evidence"], ["score_bps=9100"])
+    # Fixed proposer branches are always present and the list is ranked by ice descending.
+    roles = {p["role"] for p in props}
+    self.assertIn("independent-exploration", roles)
+    self.assertIn("adversarial-audit", roles)
+    ices = [p["ice"] for p in props]
+    self.assertEqual(ices, sorted(ices, reverse=True))
+
+  def test_run_synthetic_public_benchmark_diaphragm_shear_ok_boundary(self):
+    """Kills compare LtE->Lt: unit shear exactly equal to allowable must be shear_ok=True."""
+    dpath = Path(auto_improve.ROOT) / "tasks" / "diaphragm-mini" / "data" / "diaphragm.json"
+    allow = json.loads(dpath.read_text())["allowable_unit_shear_kN_per_m"]
+    captured = {}
+
+    def fake_grade(task_name, workdir):
+      captured[task_name] = json.loads(
+          (Path(workdir) / "output" / "results.json").read_text())
+      return {"task": task_name, "score": 1.0}
+
+    with mock.patch.object(auto_improve.pele_calc_mcp, "eng_seismic_elf",
+                           return_value={"Cs_governing": 0.119, "base_shear_kN": 500.0}), \
+        mock.patch.object(auto_improve.pele_calc_mcp, "eng_diaphragm_lateral",
+                          return_value={
+                              "end_reaction_shear_kN": 250.0,
+                              "unit_shear_kN_per_m": allow,  # exact boundary equality
+                              "max_diaphragm_moment_kNm": 900.0,
+                              "chord_force_kN": 100.0,
+                          }), \
+        mock.patch.object(auto_improve, "_grade_task", side_effect=fake_grade):
+      out = auto_improve.run_synthetic_public_benchmark()
+    self.assertEqual(set(captured), {"beam-mini", "footing-mini", "diaphragm-mini"})
+    payload = captured["diaphragm-mini"]
+    self.assertEqual(payload["unit_shear_kN_per_m"], allow)
+    self.assertIs(payload["shear_ok"], True)
+    self.assertEqual(out["mean_score"], 1.0)
+    self.assertIs(out["all_perfect"], True)
+
 
 if __name__ == "__main__":
   unittest.main()
