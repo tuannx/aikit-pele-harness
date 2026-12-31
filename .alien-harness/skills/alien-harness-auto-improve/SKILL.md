@@ -24,7 +24,7 @@ Use this skill to run, audit, extend, or troubleshoot the local automated harnes
    - **Dry-run by default** (`--mode audit` / `--mode evolve-dry` spend `$0`).
    - **Kill switch**: `touch ~/.pele-improve-kill` or `PELE_IMPROVE_KILL=1` aborts immediately before any side effect.
    - **Verifier-taint guard** (from `herdr-jev`): reject any candidate patch that weakens `verify.py` thresholds, deletes/skips tests, modifies `taskbridge.py`, or edits `.arcade-attest/decision-record.json` to hide failures.
-   - **Zero auto-merge / zero Kaggle submit**: autonomous runs commit ONLY to isolated local branches (`improve/<utc>`) and log structured JSON + Markdown evidence under `runs/improve/`.
+   - **CI before merge / zero Kaggle submit**: autonomous runs commit ONLY to isolated branches (`improve/<utc>`), reach the fork's `main` only through a PR with green CI (`--pr-merge-repo`), and log structured JSON + Markdown evidence under `runs/improve/`.
 
 ## Standard Local Commands
 
