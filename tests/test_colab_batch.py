@@ -539,6 +539,80 @@ class ColabBatchTests(unittest.TestCase):
         self.assertIn("commit=?", out)
         self.assertNotIn("deadbeef", out)
 
+    def test_remote_dry_run_exec_timeout_uses_or_and_plus_and_times(self):
+        # guards `exec_timeout = args.exec_timeout or max(900, int(args.timeout_min * 60 + 900))`
+        # (or-not-and, plus-not-minus, times-not-divide) and the flushed DRY RUN print
+        printed = []
+
+        def fake_print(*args, **kwargs):
+            printed.append((args, kwargs))
+
+        def dry_run(extra):
+            del printed[:]
+            git_ok = subprocess.CompletedProcess(["git"], 0, "deadbeef\n", "")
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(colab_batch.subprocess, "run", return_value=git_ok), \
+                    mock.patch("builtins.print", side_effect=fake_print):
+                rc = colab_batch.main(["remote", "--dry-run", "--arms", "b0",
+                                       "--repeats", "1", "--session", "pele-test"] + extra)
+            return rc, list(printed)
+
+        # default --timeout-min 20 -> 20*60 + 900 == 2100 (a killer for Add->Sub=900,
+        # Mult->Div=900 and Or->And=None)
+        rc, prints = dry_run([])
+        self.assertEqual(rc, 0)
+        texts = [str(p[0][0]) for p in prints if p[0]]
+        timeout_lines = [t for t in texts if "exec_timeout=" in t]
+        self.assertEqual(len(timeout_lines), 1)
+        self.assertIn("exec_timeout=2100s", timeout_lines[0])
+        # an explicit --exec-timeout wins over the computed default (Or->And would
+        # instead fall through to max(900, 2100))
+        rc, prints = dry_run(["--exec-timeout", "1234"])
+        self.assertEqual(rc, 0)
+        timeout_lines = [str(p[0][0]) for p in prints
+                         if p[0] and "exec_timeout=" in str(p[0][0])]
+        self.assertEqual(len(timeout_lines), 1)
+        self.assertIn("exec_timeout=1234s", timeout_lines[0])
+        # the DRY RUN banner is printed with flush=True
+        banner = [p for p in prints if p[0] and "DRY RUN" in str(p[0][0])]
+        self.assertEqual(len(banner), 1)
+        self.assertIs(banner[0][1].get("flush"), True)
+
+    def test_remote_archive_failure_reports_stderr_truncated_and_never_stops(self):
+        # guards the git archive call `capture_output=True, text=True`, the
+        # `(archived.stderr or archived.stdout)` order, and `allocated = False`
+        # staying False so the finally block never issues `colab stop`
+        runs = []
+
+        def fake_run(cmd, **kwargs):
+            runs.append((list(cmd), dict(kwargs)))
+            if cmd[0] == "git" and "archive" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "stray stdout text", "fatal: boom")
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 0, "deadbeef\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"GEMINI_API_KEY": "not-a-real-key"}), mock.patch.object(
+                    colab_batch.subprocess, "run", side_effect=fake_run):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = colab_batch.main([
+                    "remote", "--out", os.path.join(d, "grid.json"), "--session", "pele-test",
+                    "--colab", "/fake/colab", "--repeats", "1", "--arms", "v1",
+                ])
+        text = buf.getvalue()
+        self.assertEqual(rc, 1)
+        archive_cmd, archive_kwargs = [r for r in runs if "archive" in r[0]][0]
+        self.assertIs(archive_kwargs["capture_output"], True)
+        self.assertIs(archive_kwargs["text"], True)
+        self.assertIn("git archive failed: fatal: boom", text)
+        self.assertNotIn("stray stdout text", text)
+        # nothing was allocated, so no colab VM command (new/upload/stop) is issued
+        colab_cmds = [c for c, _ in runs if c[0] == "/fake/colab"]
+        self.assertEqual(colab_cmds, [])
+        self.assertNotIn("stopping Colab session", text)
+
 
 if __name__ == "__main__":
     unittest.main()
