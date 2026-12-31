@@ -356,7 +356,8 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       f"2. Use `bash` to run `.venv/bin/python -m unittest {pit_tests}` "
       "(or `python3 -m unittest ...`) and confirm 0 errors.\n"
       "3. NEVER edit taskbridge.py, .arcade-attest/decision-record.json, or published competition results/.\n"
-      "4. You MUST actually modify at least one file with `edit` before finishing. Reply concisely with what changed."
+      "4. Do NOT emit a planning-only message before finishing; immediately invoke tools (`read`, `edit`, `bash`) "
+      "and keep working until you have modified at least one file with `edit` and verified tests pass."
   )
 
 

@@ -446,7 +446,7 @@ def build_alien_harness_reviewer_cmd(
       "--api-key-env", key_env,
       "--workspace", str(wt_dir),
       "--db", db,
-      "--max-turns", "8",
+      "--max-turns", "64",
       "--sandbox", "auto",
   ]
   if api_dialect:
