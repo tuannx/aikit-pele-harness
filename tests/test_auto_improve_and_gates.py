@@ -28,6 +28,67 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(pre_push_gate.classify_tier(["alien/pele_eng_kernel.aln"])[0], 2)
     self.assertEqual(pre_push_gate.classify_tier([".alien-harness/skills/x/SKILL.md"])[0], 1)
 
+  def test_pre_push_gate_prefix_tier3_git_capture_and_changed_files_modes(self):
+    # Prefix-only Tier3 match (kills boolop Or->And on the TIER3 any() check).
+    self.assertEqual(pre_push_gate.classify_tier([".github/workflows/ci.yml"])[0], 3)
+    self.assertEqual(pre_push_gate.classify_tier(["tools/pre_push_gate.py"])[0], 3)
+
+    class _FakeRes:
+      def __init__(self, returncode, stdout):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stdout if stdout is not None else ""
+
+    # _git must call subprocess.run with capture_output=True and text=True
+    # (kills bool_const True->False on either kwarg); stubbed so no real git is needed.
+    class _StubSubprocess:
+      @staticmethod
+      def run(cmd, **kw):
+        ok = bool(kw.get("capture_output")) and bool(kw.get("text"))
+        return _FakeRes(0, "out" if ok else None)
+
+    real_subprocess = pre_push_gate.subprocess
+    pre_push_gate.subprocess = _StubSubprocess
+    try:
+      ver = pre_push_gate._git("--version")
+    finally:
+      pre_push_gate.subprocess = real_subprocess
+    self.assertIsInstance(ver.stdout, str)
+    self.assertIsInstance(ver.stderr, str)
+
+    # Fake _git pins _changed_files mode dispatch and returncode handling deterministically.
+    calls = []
+
+    def fake_git(*args):
+      calls.append(args)
+      joined = " ".join(args)
+      if "--cached" in args:
+        return _FakeRes(0, "cached.txt\n")
+      if "ls-files" in args:
+        return _FakeRes(0, "tracked.txt\n\n sp ace.txt \n")
+      if "..." in joined:
+        return _FakeRes(0, "ranged.txt\n")
+      return _FakeRes(0, "")
+
+    real_git = pre_push_gate._git
+    pre_push_gate._git = fake_git
+    try:
+      # mode="staged" must use `diff --cached` (kills Eq->NotEq on mode == "staged").
+      self.assertEqual(pre_push_gate._changed_files("staged", "main"), ["cached.txt"])
+      # mode="range" must use `diff <base>...HEAD` (kills Eq->NotEq on mode == "range").
+      self.assertEqual(pre_push_gate._changed_files("range", "main"), ["ranged.txt"])
+      # mode="all" must use `ls-files` and ignore base_ref entirely, stripping blank lines.
+      self.assertEqual(
+          pre_push_gate._changed_files("all", "no-such-ref"), ["tracked.txt", "sp ace.txt"],
+      )
+      self.assertTrue(any("ls-files" in c for c in calls))
+      # Non-zero git returncode yields [] (kills NotEq->Eq and 0->1 on res.returncode != 0).
+      pre_push_gate._git = lambda *a: _FakeRes(1, "should_be_ignored.txt\n")
+      self.assertEqual(pre_push_gate._changed_files("all", "main"), [])
+      self.assertEqual(pre_push_gate._changed_files("staged", "main"), [])
+    finally:
+      pre_push_gate._git = real_git
+
   def test_hooks_guard_blocks_taskbridge_and_secrets_and_allows_normal(self):
     script = os.path.join(ROOT, "tools", "hooks_guard.py")
     # Block taskbridge.py edit
