@@ -61,26 +61,46 @@ def kill_switch_active() -> tuple[bool, str]:
   return False, ""
 
 
-# What decides whether a change passes: the agents that write changes must not edit it.
-CHECK_CONFIG_DIRS = (".github/", ".githooks/", ".arcade-attest/")
-CHECK_CONFIG_NAMES = ("ruff.toml", ".ruff.toml", "pyproject.toml", ".gitleaks.toml", ".gitleaksignore", ".gitattributes")
+# What decides whether a change passes, or tells the reviewer what to do: the agents that write
+# changes must not edit it.
+PROTECTED_DIRS = (".github/", ".githooks/", ".arcade-attest/", ".alien-harness/")
+PROTECTED_FILES = ("tools/auto_improve.py", "tools/pele_improve_loop.py", ".alien-harness.sexp")
+PROTECTED_NAMES = (
+    "AGENTS.md", "ruff.toml", ".ruff.toml", "pyproject.toml", ".gitleaks.toml", ".gitleaksignore", ".gitattributes",
+)
 
 
-def collect_changes(wt_dir: Path, base: str) -> tuple[list[str], str, str]:
-  """Takes a snapshot of the worktree. Returns (changed paths, patch, tree id) compared with commit `base`.
+def collect_changes(repo: Path, wt_dir: Path, base: str) -> tuple[list[str], str, str]:
+  """Takes a snapshot of `repo`'s worktree `wt_dir`, compared with commit `base`.
+
+  Returns (changed paths, patch, tree id).
 
   Covers new files, and whatever the agent staged or committed itself. Commit the tree, not the
   worktree: anything that changes after this call, for example while tests run, has not been checked.
+  Raises RuntimeError if there is no reliable snapshot.
   """
-  def git(*args: str) -> str:
-    cmd = ["git", "-C", str(wt_dir), *args]
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True).stdout
+  env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
-  git("add", "-A")
-  tree = git("write-tree").strip()
-  # No renames: the old path must be listed too. --text: nothing may hide as "Binary files differ".
-  diff = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--text")
-  return [p for p in git(*diff, "--name-only", "-z", base, tree).split("\0") if p], git(*diff, base, tree), tree
+  def git(*args: str) -> str:
+    out = subprocess.run(["git", *args], cwd=wt_dir, env=env, capture_output=True)
+    if out.returncode != 0:
+      raise RuntimeError(f"git {args[0]}: {out.stderr.decode(errors='replace').strip()[-200:]}")
+    return out.stdout.decode(errors="replace")  # not text=True, which would turn a lone CR into a new line
+
+  with tempfile.TemporaryDirectory(prefix="pele-snapshot-") as tmp:
+    # Name the repository. If the agent removed the worktree's .git, git would otherwise find the
+    # checkout around it and take the files there. A new index ignores all flags set in the old one.
+    common = git("-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    env.update(GIT_DIR=common, GIT_WORK_TREE=str(wt_dir), GIT_INDEX_FILE=os.path.join(tmp, "index"), GIT_NO_REPLACE_OBJECTS="1")
+    git("read-tree", base)
+    git("add", "-A")
+    tree = git("write-tree").strip()
+    # No renames: the old path must be listed too. --text: nothing may hide as "Binary files differ".
+    diff = ("diff-tree", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", "--text", "--no-color", "--ignore-submodules=none")
+    raw = git(*diff, "--raw", "-z", base, tree).split("\0")
+    if any(entry.split(" ")[1] == "160000" for entry in raw[:-1:2]):
+      raise RuntimeError("a nested git repository, whose content cannot be reviewed")
+    return raw[1::2], git(*diff, "-p", base, tree), tree
 
 
 def check_verifier_taint(changed_paths: list[str], diff_text: str = "") -> list[str]:
@@ -89,8 +109,8 @@ def check_verifier_taint(changed_paths: list[str], diff_text: str = "") -> list[
   for p in changed_paths:
     if p == "taskbridge.py":
       taints.append("taint: modified upstream sponsor file taskbridge.py")
-    if p.startswith(CHECK_CONFIG_DIRS) or p.rsplit("/", 1)[-1] in CHECK_CONFIG_NAMES:
-      taints.append(f"taint: edited {p}, which configures the checks")
+    if p.startswith(PROTECTED_DIRS) or p in PROTECTED_FILES or p.rsplit("/", 1)[-1] in PROTECTED_NAMES:
+      taints.append(f"taint: edited protected file {p}")
     if p.startswith("results/") and p.endswith(".json"):
       taints.append(f"taint: modified published competition evidence {p} without measured run")
   if diff_text:
@@ -560,6 +580,7 @@ def run_live_worktree_round(
   base = subprocess.run(
       ["git", "-C", str(ROOT), "rev-parse", branch], capture_output=True, text=True, check=True,
   ).stdout.strip()
+  changed = []
   try:
     ah = _alien_harness_bin()
     prompt = (
@@ -577,7 +598,10 @@ def run_live_worktree_round(
           input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
           timeout=600,
       )
-    changed, diff_patch, _tree = collect_changes(wt_dir, base)
+    try:
+      changed, diff_patch, _tree = collect_changes(ROOT, wt_dir, base)
+    except RuntimeError as exc:
+      return {"status": "ERROR", "branch": branch, "reason": f"no snapshot: {exc}"}
     taints = check_verifier_taint(changed, diff_patch)
     if taints:
       return {"status": "REJECTED_TAINT", "branch": branch, "taints": taints}
@@ -594,8 +618,7 @@ def run_live_worktree_round(
     }
   finally:
     # Keep worktree only if there are clean untainted changes; clean up empty/failed worktrees.
-    st = subprocess.run(["git", "-C", str(wt_dir), "status", "--porcelain"], capture_output=True, text=True)
-    if not st.stdout.strip():
+    if not changed:
       subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
       subprocess.run(["git", "-C", str(ROOT), "branch", "-D", branch], capture_output=True)
 

@@ -261,7 +261,8 @@ class LoopMergeTests(unittest.TestCase):
     git(self.root, "push", "-q", "fork", "main")
     self.start = git(self.root, "rev-parse", "main")
     cases = {"commit": commit, "stage": stage, "move": move}
-    for name in (".gitleaks.toml", "tools/ruff.toml", ".gitattributes", ".arcade-attest/new.json"):
+    for name in (".gitleaks.toml", ".gitleaksignore", "tools/ruff.toml", ".ruff.toml", "pyproject.toml", ".gitattributes",
+                 ".arcade-attest/new.json", "tools/pele_improve_loop.py", "tools/auto_improve.py", "AGENTS.md"):
       cases[name] = lambda wt, name=name: write(wt, name)
     for name, action in cases.items():
       with self.subTest(name=name):
@@ -271,6 +272,85 @@ class LoopMergeTests(unittest.TestCase):
         self.assertIn("rejected taint", out)
         self.assertEqual(git(self.remote, "rev-parse", "main"), self.start)
         self.assertEqual(git(self.remote, "branch", "--list", "improve/*"), "")
+
+  def test_files_of_the_surrounding_checkout_are_never_taken(self):
+    (self.root / "private.txt").write_text("not for the public\n")
+    self.agent_also = lambda wt: (wt / ".git").rename(wt / "moved")
+    _code, out, _starts = self._main()
+    files = git(self.remote, "ls-tree", "-r", "--name-only", "main")
+    self.assertNotIn("private.txt", files, out)
+    self.assertIn("changed=['a.txt', 'moved']", out)
+    self.assertEqual(git(self.root, "status", "--porcelain"), "?? private.txt")
+
+  def test_git_settings_and_flags_cannot_hide_a_change(self):
+    (self.root / ".github").mkdir()
+    (self.root / ".github" / "ci.yml").write_text("strict\n")
+    git(self.root, "add", "-A")
+    git(self.root, "commit", "-qm", "ci")
+    git(self.root, "push", "-q", "fork", "main")
+
+    def edit(wt):
+      (wt / ".github" / "ci.yml").write_text("weak\n")
+
+    def flag(name):
+      def action(wt):
+        git(wt, "update-index", name, ".github/ci.yml")
+        edit(wt)
+      return action
+
+    def replace(wt):
+      old = git(wt, "rev-parse", "HEAD^{tree}")
+      edit(wt)
+      git(wt, "add", "-A")
+      git(wt, "replace", old, git(wt, "write-tree"))
+    for name, action in {
+        "skip": flag("--skip-worktree"), "assume": flag("--assume-unchanged"), "replace": replace,
+    }.items():
+      with self.subTest(name=name):
+        self.agent_also = action
+        self.assertIn("rejected taint", self._main()[1])
+        for ref in git(self.root, "replace", "--list").split():
+          git(self.root, "replace", "-d", ref)
+
+  def test_colour_and_cr_do_not_hide_text_from_the_taint_check(self):
+    git(self.root, "config", "color.ui", "always")
+    (self.wt / "t.py").write_bytes(b"x = 1\r@unittest.skip\n")
+    paths, patch, _tree = loop.auto_improve.collect_changes(self.root, self.wt, self.start)
+    self.assertEqual(loop.auto_improve.check_verifier_taint(paths, patch), ["taint: added @unittest.skip in candidate diff"])
+
+  def test_a_worktree_without_a_snapshot_only_costs_the_round(self):
+    def nested(commit):
+      def action(wt):
+        git(wt, "init", "-q", "sub")
+        if commit:
+          git(wt / "sub", "commit", "-q", "--allow-empty", "-m", "x")
+      return action
+    for commit, text in ((False, "no snapshot: git add"), (True, "nested git repository")):
+      with self.subTest(commit=commit):
+        self.agent_also = nested(commit)
+        code, out, starts = self._main(rounds=2)
+        self.assertEqual((code, len(starts)), (0, 2), out)
+        self.assertEqual(out.count(text), 2, out)
+        self.assertEqual(git(self.remote, "rev-parse", "main"), self.start)
+
+  def test_a_failed_commit_leaves_nothing_behind(self):
+    real = loop._git
+    with mock.patch.object(loop, "_git", lambda *a, **k: real("no-such-command") if a[0] == "commit-tree" else real(*a, **k)):
+      with self.assertRaises(subprocess.CalledProcessError):
+        self._main()
+    self.assertEqual(git(self.root, "branch", "--list", "improve/loop-*"), "")
+    self.assertEqual(len(git(self.root, "worktree", "list").splitlines()), 2)
+
+  def test_the_reviewer_gets_the_whole_diff(self):
+    sent = []
+
+    def reviewer(_cmd, **kwargs):
+      sent.append(kwargs["input"])
+      return subprocess.CompletedProcess([], 0, "", "")
+    with mock.patch.object(loop.proc_tree, "run", reviewer), \
+        mock.patch.object(loop.auto_improve, "_macos_tls_bridge_if_needed", lambda *a: contextlib.nullcontext("")):
+      loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS - 3) + "END", "", "deepseek", "m", "openai", "K")
+    self.assertIn("END", sent[0])
 
   def test_the_pr_holds_exactly_what_was_checked(self):
     def commit(wt):
@@ -303,7 +383,7 @@ class LoopMergeTests(unittest.TestCase):
   def test_new_and_binary_files_are_in_the_patch(self):
     (self.wt / "n\u00e9w.txt").write_text("visible\n")
     (self.wt / "x.bin").write_bytes(b"\0\xffinside\n")
-    paths, patch, _tree = loop.auto_improve.collect_changes(self.wt, self.start)
+    paths, patch, _tree = loop.auto_improve.collect_changes(self.root, self.wt, self.start)
     self.assertEqual(paths, ["b.txt", "n\u00e9w.txt", "x.bin"])
     self.assertIn("+visible", patch)
     self.assertIn("inside", patch)
@@ -359,6 +439,9 @@ class LoopMergeTests(unittest.TestCase):
       with self.subTest(name=name):
         git(self.remote, "update-ref", "refs/heads/main", self.start)
         git(self.root, "reset", "-q", "--hard", self.start)
+        for repo in (self.root, self.remote):  # both runs can start in the same second and get the same name
+          for branch in git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/improve/loop-*").split():
+            git(repo, "update-ref", "-d", branch)
         self.polls, self.merged, self.during_ci = [polls], False, push_once
         code, out, starts = self._main(rounds=2)
         self.assertEqual((code, len(starts)), (0, 1), out)

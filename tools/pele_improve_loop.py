@@ -353,10 +353,10 @@ def _pr_and_merge_to_main(
     token = _github_token()
     if not token:
       return False, False, "", f"not merged: no GitHub login for a PR; branch {branch} kept"
-    push = _git("push", "-u", remote, branch, timeout=300)
+    sha = _git("rev-parse", branch).stdout.strip()
+    push = _git("push", remote, f"{sha}:refs/heads/{branch}", timeout=300)
     if push.returncode != 0:
       return False, False, "", f"not merged: push of {branch} failed: {push.stderr.strip()[-120:]}"
-    sha = _git("rev-parse", branch).stdout.strip()
     status, pr = _open_pr(repo_slug, branch, title, body, token)
     if status != 201:
       return False, True, "", f"not merged: PR for {branch} not created (HTTP {status}): {pr.get('message', '')}"
@@ -778,7 +778,11 @@ def main(argv=None):
             ame = ev.get("assistantMessageEvent") or {}
             if ame.get("type") == "text_end":
               agent_reply = str(ame.get("content", ""))[:240]
-      changed, diff_patch, tree = auto_improve.collect_changes(wt_dir, base)
+      no_snapshot = ""
+      try:
+        changed, diff_patch, tree = auto_improve.collect_changes(ROOT, wt_dir, base)
+      except RuntimeError as exc:
+        diff_patch, tree, no_snapshot = "", "", str(exc)
       taints = auto_improve.check_verifier_taint(changed, diff_patch)
 
       cand_live = None
@@ -788,7 +792,9 @@ def main(argv=None):
       pushed = False
       pr_url = ""
       merge_note = ""
-      if not changed:
+      if no_snapshot:
+        decision_keep, reason = False, f"no snapshot: {no_snapshot}"
+      elif not changed:
         decision_keep, reason = False, f"agent made no file changes (tools={agent_tools})"
       elif taints:
         decision_keep, reason = False, f"rejected taint: {taints}"
@@ -811,9 +817,11 @@ def main(argv=None):
           commit_msg = commit_title
           if review_summary:
             commit_msg += f"\n\nReviewed-by: alien-harness-independent-reviewer ({review_summary})"
+          decision_keep = False  # until the commit exists, so that a failure cleans up
           commit = _git("commit-tree", tree, "-p", base, "-m", commit_msg)
           commit.check_returncode()
-          _git("update-ref", f"refs/heads/{branch}", commit.stdout.strip()).check_returncode()
+          _git("update-ref", "--no-deref", f"refs/heads/{branch}", commit.stdout.strip()).check_returncode()
+          decision_keep = True
           if args.pr_merge_repo:
             pr_body = (
                 f"## Autonomous PELE Harness Improvement (Round {r_idx}, `{role}`)\n\n"
