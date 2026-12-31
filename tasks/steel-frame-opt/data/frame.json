@@ -1,0 +1,36 @@
+{
+  "project": "4-Story Steel Frame — ASCE 7 ELF, P-Delta & W-Section Drift Optimization",
+  "seismic": {
+    "Sds": 0.92,
+    "Sd1": 0.56,
+    "S1": 0.65,
+    "R": 8.0,
+    "Cd": 5.5,
+    "Ie": 1.25,
+    "T_sec": 0.85
+  },
+  "stories": [
+    {"story": 1, "height_m": 4.5, "weight_kN": 4200.0, "gravity_P_kN": 15600.0, "k_lateral_kN_per_m": 95000.0},
+    {"story": 2, "height_m": 3.8, "weight_kN": 3900.0, "gravity_P_kN": 11400.0, "k_lateral_kN_per_m": 82000.0},
+    {"story": 3, "height_m": 3.8, "weight_kN": 3900.0, "gravity_P_kN": 7500.0,  "k_lateral_kN_per_m": 68000.0},
+    {"story": 4, "height_m": 3.8, "weight_kN": 3600.0, "gravity_P_kN": 3600.0,  "k_lateral_kN_per_m": 52000.0}
+  ],
+  "drift_limit_ratio": 0.020,
+  "p_delta_theta_max": 0.10,
+  "column_check": {
+    "unbraced_length_m": 4.5,
+    "k_factor": 1.0,
+    "E_GPa": 200.0,
+    "fy_MPa": 345.0,
+    "factored_axial_Pu_kN": 3200.0,
+    "phi_c": 0.90,
+    "catalog": [
+      {"section": "W14x68",  "mass_kg_per_m": 101.2, "area_cm2": 129.0, "I_min_cm4": 5040.0},
+      {"section": "W14x82",  "mass_kg_per_m": 122.0, "area_cm2": 155.0, "I_min_cm4": 6160.0},
+      {"section": "W14x90",  "mass_kg_per_m": 134.0, "area_cm2": 171.0, "I_min_cm4": 15100.0},
+      {"section": "W14x109", "mass_kg_per_m": 162.0, "area_cm2": 206.0, "I_min_cm4": 18600.0},
+      {"section": "W14x120", "mass_kg_per_m": 179.0, "area_cm2": 228.0, "I_min_cm4": 20600.0},
+      {"section": "W14x132", "mass_kg_per_m": 196.0, "area_cm2": 250.0, "I_min_cm4": 22800.0}
+    ]
+  }
+}

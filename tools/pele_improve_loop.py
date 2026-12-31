@@ -39,6 +39,9 @@ PUBLIC_TASKS = (
     "diaphragm-mini",
     "mep-cooling-mini",
     "shoring-mini",
+    "steel-frame-opt",
+    "datahall-mep-sizing",
+    "geotech-mat-seismic",
 )
 PIT_TARGETS = {
     "verify.py": "tests/test_verify_paths.py tests/test_verify_formats.py",

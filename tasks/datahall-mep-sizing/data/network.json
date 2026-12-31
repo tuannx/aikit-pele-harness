@@ -1,0 +1,35 @@
+{
+  "project": "Multi-Zone Data Hall — Mixed-Unit Cooling, Pipe Sizing & Pump Curve Intersection",
+  "zones": [
+    {"name": "Zone-A", "it_load_kW": 450.0, "aux_load_BTU_per_hr": 85300.0},
+    {"name": "Zone-B", "it_load_TR": 165.0, "aux_load_kW": 18.0},
+    {"name": "Zone-C", "it_load_kW": 520.0, "aux_load_kW": 24.0}
+  ],
+  "water_loop": {
+    "design_factor": 1.12,
+    "supply_temp_F": 44.6,
+    "return_temp_F": 59.0,
+    "cp_kJ_kgK": 4.186,
+    "density_kg_m3": 998.2,
+    "viscosity_Pa_s": 0.001002
+  },
+  "header_pipe": {
+    "equivalent_length_ft": 520.0,
+    "roughness_mm": 0.045,
+    "max_velocity_m_s": 2.40,
+    "max_gradient_Pa_per_m": 400.0,
+    "nps_catalog_mm": [
+      {"nps": "NPS-6",  "id_mm": 154.1},
+      {"nps": "NPS-8",  "id_mm": 202.7},
+      {"nps": "NPS-10", "id_mm": 254.5},
+      {"nps": "NPS-12", "id_mm": 303.2}
+    ]
+  },
+  "pump_curve": {
+    "shutoff_head_H0_m": 32.0,
+    "curve_coeff_c_s2_per_m5": 1850.0,
+    "static_and_coil_head_m": 12.0,
+    "system_k_s2_per_m5": 1400.0,
+    "pump_efficiency": 0.79
+  }
+}

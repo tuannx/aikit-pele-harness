@@ -448,6 +448,43 @@ class PeleCalcMCPTests(unittest.TestCase):
         self.assertFalse(g_bad["checks"][first_num])
         self.assertLess(g_bad["score"], 1.0)
 
+  def test_hard_public_tasks_graders_xlsx_and_zip(self):
+    import tempfile
+    import zipfile
+
+    def write_minimal_xlsx(path):
+      with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<worksheet><sheetData><row r="1"><c r="A1"><f>SUM(B1:B4)</f><v>100</v></c></row></sheetData></worksheet>',
+        )
+
+    for task_name, xlsx_name, is_zip, expected_checks in (
+        ("steel-frame-opt", "schedule.xlsx", False, 18),
+        ("datahall-mep-sizing", "boq_hydraulics.xlsx", False, 17),
+        ("geotech-mat-seismic", None, True, 15),
+    ):
+      mod = _load_grader(task_name)
+      ref = mod.reference()
+      with tempfile.TemporaryDirectory() as wd:
+        out_dir = os.path.join(wd, "output")
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
+          json.dump(ref, fh)
+        rep_text = f"# {task_name} Report\n\n" + ("Detailed engineering verification summary. " * 25)
+        with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
+          fh.write(rep_text)
+        if xlsx_name:
+          write_minimal_xlsx(os.path.join(out_dir, xlsx_name))
+        if is_zip:
+          with zipfile.ZipFile(os.path.join(out_dir, "submission.zip"), "w") as zf:
+            zf.writestr("results.json", json.dumps(ref))
+            zf.writestr("report.md", rep_text)
+            zf.writestr("summary.csv", "metric,value\nFS_liquefaction,1.0\n")
+        g_ok = mod.grade(wd)
+        self.assertEqual(len(g_ok["checks"]), expected_checks, g_ok)
+        self.assertEqual(g_ok["score"], 1.0, g_ok)
+
 
 if __name__ == "__main__":
   unittest.main()
