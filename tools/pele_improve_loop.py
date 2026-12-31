@@ -14,6 +14,7 @@ Combines:
 """
 import argparse
 import datetime as dt
+import hashlib
 import http.client
 import json
 import os
@@ -66,6 +67,10 @@ PIT_TARGETS = {
     "tools/check_notebook.py": "tests/test_check_notebook.py",
     "tools/maintainer_status.py": "tests/test_maintainer_status.py",
     "tools/auto_improve.py": "tests/test_auto_improve_and_gates.py",
+    "tools/pele_deliverables.py": "tests/test_py_pit.py",
+    "tools/pit_triage.py": "tests/test_py_pit.py",
+    "tools/run_paired_bench.py": "tests/test_py_pit.py",
+    "tools/vitals_monitor.py": "tests/test_py_pit.py",
 }
 AUTO_PIT_CASCADE = (
     "verify.py",
@@ -80,7 +85,45 @@ AUTO_PIT_CASCADE = (
     "tools/check_notebook.py",
     "tools/maintainer_status.py",
     "tools/auto_improve.py",
+    "tools/pele_deliverables.py",
+    "tools/pit_triage.py",
+    "tools/run_paired_bench.py",
+    "tools/vitals_monitor.py",
 )
+PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
+
+
+def _pit_fingerprint(repo_dir: Path, target_rel: str) -> str:
+  """Content-addressed SHA-256 over target module, its PIT test files, and py_pit.py."""
+  h = hashlib.sha256()
+  rels = [target_rel, "tools/py_pit.py", *(PIT_TARGETS.get(target_rel, "").split())]
+  for rel in rels:
+    p = repo_dir / rel
+    h.update(rel.encode("utf-8"))
+    h.update(b"\0")
+    if p.is_file():
+      h.update(p.read_bytes())
+    h.update(b"\0")
+  return h.hexdigest()
+
+
+def _load_pit_cache(path: Path = PIT_CACHE_PATH) -> dict:
+  try:
+    if path.is_file():
+      data = json.loads(path.read_text(encoding="utf-8"))
+      if isinstance(data, dict):
+        return data
+  except (OSError, ValueError):
+    pass
+  return {}
+
+
+def _save_pit_cache(cache: dict, path: Path = PIT_CACHE_PATH) -> None:
+  try:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cache, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+  except OSError:
+    pass
 
 
 def parse_review_verdict(text: str) -> tuple[bool, str]:
@@ -497,10 +540,11 @@ def measure_worktree(
     model: str,
     tasks: tuple[str, ...],
     pit_target: str = "verify.py",
+    skip_gate: bool = False,
 ) -> dict:
   """Measures deterministic gates, py_pit(pit_target), and optional live PELE public bench."""
   py = str(ROOT / ".venv" / "bin" / "python") if (ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
-  gate_rc = proc_tree.run(
+  gate_rc = 0 if skip_gate else proc_tree.run(
       [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
       cwd=str(repo_dir), timeout=120,
   ).returncode
@@ -581,16 +625,38 @@ def main(argv=None):
 
   pit_target = AUTO_PIT_CASCADE[0] if args.pit_target == "auto" else args.pit_target
   print(f"[pele-loop] measuring baseline (rounds={rounds}, model={args.model}, live_bench={args.live_bench}, pit_target={args.pit_target}, review={not args.no_review}, auto_merge={args.auto_merge}, max_spend=${args.max_spend_usd:.2f})", flush=True)
-  baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks, pit_target=pit_target)
+  pit_cache = _load_pit_cache()
   if args.pit_target == "auto":
-    for next_target in AUTO_PIT_CASCADE[1:]:
-      if baseline["py_pit_bps"] < 10000:
-        break
-      print(f"[pele-loop] {pit_target} saturated at 10000 bps -> auto-switching py_pit target to {next_target}", flush=True)
-      pit_target = next_target
-      nxt = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target)
-      for k in ("py_pit_target", "py_pit_bps", "py_pit_killed", "py_pit_survived", "py_pit_flaky", "py_pit_survivors"):
-        baseline[k] = nxt[k]
+    # Fast-skip unchanged 10000-bps targets via SHA-256 cache so measure_worktree runs ONCE.
+    uncached = []
+    for cand_target in AUTO_PIT_CASCADE:
+      fp = _pit_fingerprint(ROOT, cand_target)
+      if pit_cache.get(cand_target) == fp:
+        print(f"[pele-loop] {cand_target} cached at 10000 bps (unchanged) -> skip", flush=True)
+      else:
+        uncached.append((cand_target, fp))
+    if not uncached:
+      pit_target = AUTO_PIT_CASCADE[-1]
+      baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks, pit_target=pit_target)
+    else:
+      pit_target, first_fp = uncached[0]
+      baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks, pit_target=pit_target)
+      if baseline["py_pit_bps"] >= 10000 and baseline.get("py_pit_flaky", 0) == 0:
+        pit_cache[pit_target] = first_fp
+        _save_pit_cache(pit_cache)
+      for next_target, next_fp in uncached[1:]:
+        if baseline["py_pit_bps"] < 10000:
+          break
+        print(f"[pele-loop] {pit_target} saturated at 10000 bps (cached) -> auto-switching py_pit target to {next_target}", flush=True)
+        pit_target = next_target
+        nxt = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target, skip_gate=True)
+        for k in ("py_pit_target", "py_pit_bps", "py_pit_killed", "py_pit_survived", "py_pit_flaky", "py_pit_survivors"):
+          baseline[k] = nxt[k]
+        if baseline["py_pit_bps"] >= 10000 and baseline.get("py_pit_flaky", 0) == 0:
+          pit_cache[pit_target] = next_fp
+          _save_pit_cache(pit_cache)
+  else:
+    baseline = measure_worktree(ROOT, args.live_bench and not args.dry_run, args.model, tasks, pit_target=pit_target)
   live_base = baseline.get("live_pele")
   live_str = (
       f" live_pele=mean:{live_base['mean_score']} calls:{live_base['total_calls']} cost:${live_base['total_cost_usd']:.6f}"
