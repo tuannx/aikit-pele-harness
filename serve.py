@@ -275,6 +275,23 @@ MCP_CATALOG = (
     " mcp_find to see a tool's parameters, then mcp_call to run it.\n"
     "{catalog}"
 )
+# MCP servers may publish `instructions` in their initialize result (the MCP
+# spec's server guidance). Surfacing them costs no extra model call and lets a
+# server teach batching/pacing rules the harness prompt cannot know.
+SERVER_GUIDANCE_CHARS = 1024
+SERVER_GUIDANCE_TOTAL = 2048
+MCP_GUIDANCE = (
+    "\n\nThe task's tools publish this usage guidance; follow it to spend fewer"
+    " calls:\n{guidance}"
+)
+
+
+def _server_instructions(result, limit=SERVER_GUIDANCE_CHARS):
+  """Returns a server's `instructions` string from its initialize result."""
+  text = result.get("instructions") if isinstance(result, dict) else None
+  if not isinstance(text, str):
+    return ""
+  return " ".join(text.split())[:limit].strip()
 
 
 def unique_name(name, taken):
@@ -293,10 +310,11 @@ class MCPServer(taskbridge.MCPClient):
     super().__init__(session, str(spec["url"]), client="aikit-harness")
     self.name = str(spec.get("name") or "mcp")
     self.tools = []
+    self.instructions = ""
 
   async def start(self):
     """Initializes the MCP session and fetches the server's tool list."""
-    await self.initialize()
+    self.instructions = _server_instructions(await self.initialize())
     self.tools = await self.list_tools()
 
   async def call(self, name, arguments):
@@ -347,6 +365,7 @@ class StdioMCPServer(taskbridge.MCPClient):
       }
     self.cwd = spec.get("cwd") or getattr(session, "workdir", None) or None
     self.tools = []
+    self.instructions = ""
     self.proc = None
     self._ids = 0
     self._lock = asyncio.Lock()
@@ -371,7 +390,7 @@ class StdioMCPServer(taskbridge.MCPClient):
           f"cannot start {self.command}: {exc}") from exc
     self._stderr_task = asyncio.create_task(self._drain_stderr())
     try:
-      await self.initialize()
+      self.instructions = _server_instructions(await self.initialize())
       self.tools = await self.list_tools()
     except BaseException:
       await self.close()
@@ -538,6 +557,7 @@ class MCPGateway:
     self.functions = []
     self.direct = False
     self.catalog = ""
+    self.guidance = ""
     self.mode = "none"
 
   async def connect(self):
@@ -614,6 +634,10 @@ class MCPGateway:
             },
         })
       self.catalog += f"\n{server.name}: {', '.join(names)}"
+      if server.instructions:
+        block = f"- {server.name}: {server.instructions}"
+        if len(self.guidance) + len(block) <= SERVER_GUIDANCE_TOTAL:
+          self.guidance += ("\n" if self.guidance else "") + block
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
@@ -625,13 +649,19 @@ class MCPGateway:
     ):
       self.direct = True
       self.mode = "direct"
-      return MCP_DIRECT
+      return MCP_DIRECT + self.guidance_prompt()
     self.mode = "catalog"
     return self.catalog_prompt()
 
+  def guidance_prompt(self):
+    """Returns the server-published usage guidance section for the system prompt."""
+    if not self.guidance:
+      return ""
+    return MCP_GUIDANCE.format(guidance=self.guidance)
+
   def catalog_prompt(self):
     """Returns the catalog-mode prompt for the tools discovered so far."""
-    return MCP_CATALOG.format(catalog=self.catalog)
+    return MCP_CATALOG.format(catalog=self.catalog) + self.guidance_prompt()
 
   async def close(self):
     """Reaps every stdio server process this gateway started."""

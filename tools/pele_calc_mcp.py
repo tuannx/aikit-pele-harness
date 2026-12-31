@@ -17,6 +17,24 @@ import sys
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "aikit-pele-calc-mcp", "version": "1.0.0"}
 
+# Usage guidance published in the MCP `initialize` result. Every rule here is
+# about spending FEWER model calls for the same verified numbers: one call per
+# computation, all independent computations in the same turn, and one audit at
+# the end instead of a re-check loop.
+INSTRUCTIONS = (
+    "pele-calc returns exact deterministic engineering numbers (SI, zero LLM). "
+    "To spend the fewest calls: (1) issue every independent calculation in the "
+    "SAME turn as parallel tool calls, never one call per turn; (2) pass all "
+    "quantities of one unit dimension in a single eng_convert_units call via "
+    "batch=[{value,from_unit,to_unit},...]; (3) give each calculator its FULL "
+    "load list (uniform_load_kN_per_m plus every point_loads entry) once, and "
+    "pass elastic_modulus_GPa / second_moment_of_area_cm4 directly - do not "
+    "convert units first when a tool already takes SI; (4) call "
+    "eng_verify_numbers once at the end with all got/reference pairs; (5) never "
+    "repeat a call with identical arguments - reuse the structuredContent you "
+    "already have."
+)
+
 # Unit conversion tables grouped by physical dimension (to canonical SI base).
 UNIT_GROUPS = {
     "length": {
@@ -1029,6 +1047,7 @@ def handle_rpc(msg: dict):
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": SERVER_INFO,
+            "instructions": INSTRUCTIONS,
         },
     }
   if method == "tools/list":
