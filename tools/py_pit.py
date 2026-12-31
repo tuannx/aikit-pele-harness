@@ -14,7 +14,9 @@ import ast
 import concurrent.futures
 import copy
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -158,19 +160,41 @@ def _copy_repo_for_worker(repo_root: Path, dest: Path):
   shutil.copytree(repo_root, dest, ignore=ignore, dirs_exist_ok=True)
 
 
-def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
+def _kill_process_group(pid: int) -> None:
+  """Kills an entire process group cleanly so mutated child/grandchild loops never orphan."""
   try:
-    proc = subprocess.run(
-        test_cmd,
-        cwd=str(cwd),
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-    )
-    return "KILLED" if proc.returncode != 0 else "SURVIVED"
+    os.killpg(pid, signal.SIGKILL)
+  except ProcessLookupError:
+    pass
+  except PermissionError:
+    try:
+      os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+
+
+def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
+  proc = subprocess.Popen(
+      test_cmd,
+      cwd=str(cwd),
+      shell=True,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+      start_new_session=True,
+  )
+  try:
+    rc = proc.wait(timeout=timeout_sec)
+    return "KILLED" if rc != 0 else "SURVIVED"
   except subprocess.TimeoutExpired:
+    _kill_process_group(proc.pid)
+    try:
+      proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+      pass
     return "TIMEOUT"
+  finally:
+    if proc.poll() is None:
+      _kill_process_group(proc.pid)
 
 
 def classify_k_runs(statuses: list[str]) -> str:

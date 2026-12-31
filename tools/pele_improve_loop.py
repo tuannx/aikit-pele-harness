@@ -438,7 +438,7 @@ def measure_worktree(
       repo_root=repo_dir,
       target_rel=target_rel,
       test_cmd=f"{py} -m unittest {test_files}",
-      jobs=4,
+      jobs=2,
       timeout_sec=20.0,
       max_mutants=0 if target_rel == "verify.py" else 120,
       k_runs=1,

@@ -51,4 +51,4 @@ fi
 echo "$$" > "${LOCK_DIR}/pid"
 trap 'rm -rf "${LOCK_DIR}"' EXIT
 
-"${PYTHON_BIN}" "${REPO_ROOT}/tools/pele_improve_loop.py" "$@"
+nice -n 15 "${PYTHON_BIN}" "${REPO_ROOT}/tools/pele_improve_loop.py" "$@"
