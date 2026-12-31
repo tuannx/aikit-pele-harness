@@ -10,6 +10,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
@@ -141,6 +142,134 @@ class WorkflowAndGateTests(unittest.TestCase):
         self.assertTrue(pre_push_gate.check_secrets_and_forbidden(["leak.py"]))
       finally:
         pre_push_gate.ROOT = real_root
+
+  def test_gate_boundaries_taskbridge_identity_and_codegraph_path(self):
+    """Kills surviving mutants in check_secrets_and_forbidden (size boundary),
+    check_taskbridge_unchanged (git returncode / is_file / byte equality),
+    and check_alien_harness_codegraph (which() or fallback resolution)."""
+    tok = "AI" + "za" + "Q" * 24
+
+    class _FakeRes:
+      def __init__(self, returncode, stdout):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = ""
+
+    # ---- check_secrets_and_forbidden: exact 2_000_000-byte scan boundary (kills LtE->Lt) ----
+    limit = 2_000_000
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_root = Path(tmp)
+      head = "k = " + tok + "\n"
+      (tmp_root / "edge.txt").write_text(head + "x" * (limit - len(head)), encoding="utf-8")
+      self.assertEqual((tmp_root / "edge.txt").stat().st_size, limit)
+      real_root = pre_push_gate.ROOT
+      pre_push_gate.ROOT = tmp_root
+      try:
+        # A file exactly at the cap is still scanned (mutant `<` would skip it silently).
+        self.assertTrue(pre_push_gate.check_secrets_and_forbidden(["edge.txt"]))
+      finally:
+        pre_push_gate.ROOT = real_root
+
+    # ---- check_taskbridge_unchanged: returncode, is_file, byte-identity matrix ----
+    real_git = pre_push_gate._git
+    real_root = pre_push_gate.ROOT
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_root = Path(tmp)
+      pre_push_gate.ROOT = tmp_root
+      try:
+        pre_push_gate._git = lambda *a: _FakeRes(0, "upstream-bytes\n")
+        # Missing sponsor file is reported (kills negate_drop on `not cur_path.is_file()`).
+        self.assertEqual(
+            pre_push_gate.check_taskbridge_unchanged("main"), ["taskbridge.py missing"],
+        )
+        # Byte-identical copy passes (kills binop Div->Mult on ROOT / "taskbridge.py"
+        # and compare NotEq->Eq on read_text() != base.stdout).
+        tb = tmp_root / "taskbridge.py"
+        tb.write_text("upstream-bytes\n", encoding="utf-8")
+        self.assertEqual(pre_push_gate.check_taskbridge_unchanged("main"), [])
+        # One differing byte is a violation; a successful `git show` (rc=0) must NOT
+        # short-circuit to [] (kills NotEq->Eq and int_const 0->1 on returncode != 0).
+        tb.write_text("upstream-bytez\n", encoding="utf-8")
+        viol = pre_push_gate.check_taskbridge_unchanged("main")
+        self.assertEqual(len(viol), 1, viol)
+        self.assertIn("taskbridge.py modified", viol[0])
+        # Unknown base ref (git show fails) is skipped rather than flagged.
+        pre_push_gate._git = lambda *a: _FakeRes(128, "")
+        self.assertEqual(pre_push_gate.check_taskbridge_unchanged("no-such-ref"), [])
+      finally:
+        pre_push_gate._git = real_git
+        pre_push_gate.ROOT = real_root
+
+    # ---- check_alien_harness_codegraph: `shutil.which(...) or fallback` resolution ----
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_root = Path(tmp)
+      fake_ah = tmp_root / "alien-harness"
+      fake_ah.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+      fake_ah.chmod(0o755)
+      plain_ah = tmp_root / "not-executable"
+      plain_ah.write_text("x", encoding="utf-8")
+      plain_ah.chmod(0o644)
+      mk = lambda out: subprocess.CompletedProcess([], 0, out, "")  # noqa: E731
+      seen = []
+
+      reply = [mk("")]
+
+      def fake_run(cmd, **kw):
+        seen.append((cmd, kw))
+        return reply[0]
+
+      with mock.patch.object(pre_push_gate.Path, "home", staticmethod(lambda: tmp_root / "nohome")):
+        # PATH hit must be preferred over the ~/.local/bin fallback (kills boolop Or->And).
+        with mock.patch.object(pre_push_gate.shutil, "which", lambda name: str(fake_ah)):
+          reply[0] = mk("codegraph audit: files=11 edges=13 cycles=1 smells=1\n")
+          with mock.patch.object(pre_push_gate.subprocess, "run", fake_run):
+            ok, msg = pre_push_gate.check_alien_harness_codegraph()
+        self.assertTrue(ok, msg)
+        self.assertIn("codegraph OK", msg)
+        self.assertIn("cycles=1", msg)
+        # At the baseline ceiling (cycles=1, smells=1) the audit must still pass
+        # (kills Gt->GtE on both threshold comparisons).
+        self.assertIn("smells=1", msg)
+        # Subprocess must be invoked with capture_output/text (kills bool_const True->False).
+        cmd0, kw0 = seen[-1]
+        self.assertEqual(cmd0[0], str(fake_ah))
+        self.assertIn("/graph audit", kw0.get("input", ""))
+        self.assertTrue(kw0.get("capture_output"))
+        self.assertTrue(kw0.get("text"))
+
+        # No binary anywhere => deterministic skip (kills isfile(None) crash from Or->And).
+        with mock.patch.object(pre_push_gate.shutil, "which", lambda name: None):
+          ok_skip, msg_skip = pre_push_gate.check_alien_harness_codegraph()
+        self.assertTrue(ok_skip, msg_skip)
+        self.assertIn("not found", msg_skip)
+
+        # Present but non-executable binary is also a skip (kills boolop Or->And on
+        # `not isfile(ah) or not os.access(ah, os.X_OK)`).
+        with mock.patch.object(pre_push_gate.shutil, "which", lambda name: str(plain_ah)):
+          ok_noexec, msg_noexec = pre_push_gate.check_alien_harness_codegraph()
+        self.assertTrue(ok_noexec, msg_noexec)
+        self.assertIn("not found", msg_noexec)
+
+        # A new cycle/smell beyond the single upstream baseline fails the gate
+        # (kills int_const 1->0 on both thresholds).
+        with mock.patch.object(pre_push_gate.shutil, "which", lambda name: str(fake_ah)):
+          for bad_out, tag in (
+              ("codegraph audit: files=11 edges=14 cycles=2 smells=0\n", "cycles=2"),
+              ("codegraph audit: files=11 edges=14 cycles=0 smells=2\n", "smells=2"),
+          ):
+            reply[0] = mk(bad_out)
+            with mock.patch.object(pre_push_gate.subprocess, "run", fake_run):
+              ok_bad, msg_bad = pre_push_gate.check_alien_harness_codegraph()
+            self.assertFalse(ok_bad, msg_bad)
+            self.assertIn("codegraph regression", msg_bad)
+            self.assertIn(tag, msg_bad)
+
+          # Unparseable audit output fails closed (kills bool_const False->True).
+          reply[0] = mk("no summary here\n")
+          with mock.patch.object(pre_push_gate.subprocess, "run", fake_run):
+            ok_unparsed, msg_unparsed = pre_push_gate.check_alien_harness_codegraph()
+        self.assertFalse(ok_unparsed, msg_unparsed)
+        self.assertIn("failed to produce summary", msg_unparsed)
 
   def test_hooks_guard_blocks_taskbridge_and_secrets_and_allows_normal(self):
     script = os.path.join(ROOT, "tools", "hooks_guard.py")
