@@ -1381,6 +1381,60 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(out["mean_score"], 1.0)
     self.assertIs(out["all_perfect"], True)
 
+  def test_run_alien_pit_gate_mkdir_parents_and_exist_ok_table(self):
+    """Kills bool_const parents=True->False and exist_ok=True->False on out_json.parent.mkdir."""
+    rows = [
+        ("missing_parent_root", False),
+        ("preexisting_build_dir", True),
+    ]
+    for name, pre_create in rows:
+      with self.subTest(layout=name), tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        troot = tmp / "root"
+        if pre_create:
+          (troot / "build").mkdir(parents=True)
+        alien_dir = tmp / "alien"
+        (alien_dir / "build").mkdir(parents=True)
+        (alien_dir / "build" / "alien").write_text("#!/bin/sh\n", encoding="utf-8")
+        pit = tmp / "alien-pit"
+        pit.write_text("#!/bin/sh\n", encoding="utf-8")
+        calls = []
+
+        def fake_run(cmd, **kw):
+          calls.append((list(cmd), kw))
+          jpath = Path(cmd[cmd.index("--json") + 1])
+          jpath.write_text(json.dumps({"summary": {"score_bps": 10000}}), encoding="utf-8")
+          return types.SimpleNamespace(returncode=0, stdout="")
+
+        with mock.patch.object(auto_improve, "ROOT", troot), \
+            mock.patch.object(auto_improve, "_alien_pit_bin", return_value=str(pit)), \
+            mock.patch.object(auto_improve.proc_tree, "run", side_effect=fake_run), \
+            mock.patch.dict(os.environ, {"ALIEN_DIR": str(alien_dir)}):
+          if not pre_create:
+            self.assertFalse(troot.exists(), "root must be absent before the gate creates it")
+          out = auto_improve.run_alien_pit_gate()
+        self.assertEqual(out["status"], "PASS", (name, out))
+        self.assertEqual(out["returncode"], 0, name)
+        self.assertEqual(out["summary"], {"score_bps": 10000}, name)
+        self.assertTrue((troot / "build").is_dir(), name)
+        self.assertEqual(len(calls), 1, name)
+
+  def test_build_tthe_proposals_alien_pit_zero_survivors_boundary(self):
+    """Kills compare Gt->GtE on `alien_pit_sum.get('survived', 0) > 0`."""
+    audit = {
+        "py_pit_verify": {"survivors": []},
+        "alien_pit": {"summary": {"survived": 0, "score_bps": 10000}},
+    }
+    props = auto_improve.build_tthe_proposals(audit)
+    self.assertEqual([p["title"] for p in props if "alien-pit" in p["title"]], [])
+    self.assertEqual([p["title"] for p in props if "py_pit" in p["title"]], [])
+    self.assertEqual({p["role"] for p in props}, {"independent-exploration", "adversarial-audit"})
+    # Missing alien_pit / summary blocks must neither raise nor emit an alien-pit proposal.
+    for empty in ({}, {"alien_pit": {}}, {"alien_pit": {"summary": None}}):
+      with self.subTest(missing=empty):
+        rows = auto_improve.build_tthe_proposals(empty)
+        self.assertEqual([p["title"] for p in rows if "alien-pit" in p["title"]], [])
+
 
 if __name__ == "__main__":
   unittest.main()
