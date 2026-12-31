@@ -336,13 +336,16 @@ def _sync_local_main(remote: str) -> str:
 
 def _pr_and_merge_to_main(
     branch: str,
+    sha: str,
     wt_dir: Path,
     remote: str,
     repo_slug: str,
     title: str,
     body: str,
 ) -> tuple[bool, bool, str, str]:
-  """Raises a PR, waits for green CI and squash-merges it into the fork's main.
+  """Raises a PR for commit `sha`, waits for green CI and squash-merges it into the fork's main.
+
+  `branch` is only a name here: a tag or a moved branch must not decide what is merged.
 
   There is no other way into main. If anything fails, the PR is closed and its branch is kept.
   The worktree is always removed.
@@ -353,10 +356,9 @@ def _pr_and_merge_to_main(
     token = _github_token()
     if not token:
       return False, False, "", f"not merged: no GitHub login for a PR; branch {branch} kept"
-    push = _git("push", "-u", remote, branch, timeout=300)
+    push = _git("push", remote, f"{sha}:refs/heads/{branch}", timeout=300)
     if push.returncode != 0:
       return False, False, "", f"not merged: push of {branch} failed: {push.stderr.strip()[-120:]}"
-    sha = _git("rev-parse", branch).stdout.strip()
     status, pr = _open_pr(repo_slug, branch, title, body, token)
     if status != 201:
       return False, True, "", f"not merged: PR for {branch} not created (HTTP {status}): {pr.get('message', '')}"
@@ -492,7 +494,8 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       "   - If role=adversarial-audit: fix edge-case bugs in target module or tools/ with scripted regression tests.\n"
       f"2. Run ONE compound `bash` verification command: "
       f"`.venv/bin/python -m unittest {pit_tests} && .venv/bin/ruff check {pit_target} {pit_tests}`.\n"
-      "3. NEVER edit taskbridge.py, .arcade-attest/decision-record.json, or published competition results/.\n"
+      "3. NEVER edit taskbridge.py, published competition results/, or these protected files (the round is rejected): "
+      f"{', '.join(auto_improve.PROTECTED_DIRS + auto_improve.PROTECTED_FILES + auto_improve.PROTECTED_NAMES)}.\n"
       "4. Do NOT emit a planning-only message; immediately invoke tools (`read`, `edit`, `bash`) "
       "until you have modified at least one file with `edit` and confirmed tests + ruff pass."
   )
@@ -748,7 +751,7 @@ def main(argv=None):
       print(f"[pele-loop] worktree add failed: {add.stderr.strip()[:200]}", file=sys.stderr)
       break
 
-    base = _git("rev-parse", branch).stdout.strip()
+    base = _git("rev-parse", f"refs/heads/{branch}").stdout.strip()
     started = time.monotonic()
     decision_keep = False
     reason = ""
@@ -778,7 +781,11 @@ def main(argv=None):
             ame = ev.get("assistantMessageEvent") or {}
             if ame.get("type") == "text_end":
               agent_reply = str(ame.get("content", ""))[:240]
-      changed, diff_patch, tree = auto_improve.collect_changes(wt_dir, base)
+      no_snapshot = ""
+      try:
+        changed, diff_patch, tree = auto_improve.collect_changes(ROOT, wt_dir, base)
+      except RuntimeError as exc:
+        diff_patch, tree, no_snapshot = "", "", str(exc)
       taints = auto_improve.check_verifier_taint(changed, diff_patch)
 
       cand_live = None
@@ -788,7 +795,9 @@ def main(argv=None):
       pushed = False
       pr_url = ""
       merge_note = ""
-      if not changed:
+      if no_snapshot:
+        decision_keep, reason = False, f"no snapshot: {no_snapshot}"
+      elif not changed:
         decision_keep, reason = False, f"agent made no file changes (tools={agent_tools})"
       elif taints:
         decision_keep, reason = False, f"rejected taint: {taints}"
@@ -811,9 +820,12 @@ def main(argv=None):
           commit_msg = commit_title
           if review_summary:
             commit_msg += f"\n\nReviewed-by: alien-harness-independent-reviewer ({review_summary})"
+          decision_keep = False  # until the commit exists, so that a failure cleans up
           commit = _git("commit-tree", tree, "-p", base, "-m", commit_msg)
           commit.check_returncode()
-          _git("update-ref", f"refs/heads/{branch}", commit.stdout.strip()).check_returncode()
+          sha = commit.stdout.strip()
+          _git("update-ref", "--no-deref", f"refs/heads/{branch}", sha).check_returncode()
+          decision_keep = True
           if args.pr_merge_repo:
             pr_body = (
                 f"## Autonomous PELE Harness Improvement (Round {r_idx}, `{role}`)\n\n"
@@ -823,7 +835,7 @@ def main(argv=None):
                 f"- **Independent read-only reviewer:** `APPROVE` — {review_summary or 'n/a'}\n"
             )
             merged, pushed, pr_url, merge_note = _pr_and_merge_to_main(
-                branch, wt_dir, remote, args.pr_merge_repo, commit_title, pr_body,
+                branch, sha, wt_dir, remote, args.pr_merge_repo, commit_title, pr_body,
             )
             if merged:
               baseline = cand
