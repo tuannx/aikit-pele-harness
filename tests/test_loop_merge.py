@@ -94,7 +94,7 @@ class LoopMergeTests(unittest.TestCase):
     return 200, pr
 
   def _run(self):
-    return loop._pr_and_merge_to_main("improve/x", self.wt, "fork", "o/r", "title", "body")
+    return loop._pr_and_merge_to_main("improve/x", self.sha, self.wt, "fork", "o/r", "title", "body")
 
   def _assert_not_merged(self, result, text):
     self.assertEqual(result[0], False)
@@ -261,9 +261,6 @@ class LoopMergeTests(unittest.TestCase):
     git(self.root, "push", "-q", "fork", "main")
     self.start = git(self.root, "rev-parse", "main")
     cases = {"commit": commit, "stage": stage, "move": move}
-    for name in (".gitleaks.toml", ".gitleaksignore", "tools/ruff.toml", ".ruff.toml", "pyproject.toml", ".gitattributes",
-                 ".arcade-attest/new.json", "tools/pele_improve_loop.py", "tools/auto_improve.py", "AGENTS.md"):
-      cases[name] = lambda wt, name=name: write(wt, name)
     for name, action in cases.items():
       with self.subTest(name=name):
         self.agent_also = action
@@ -273,6 +270,15 @@ class LoopMergeTests(unittest.TestCase):
         self.assertEqual(git(self.remote, "rev-parse", "main"), self.start)
         self.assertEqual(git(self.remote, "branch", "--list", "improve/*"), "")
 
+  def test_protected_files(self):
+    check = loop.auto_improve.check_verifier_taint
+    for name in (".github/x", ".githooks/x", ".arcade-attest/new.json", ".alien-harness/x", ".agents/hooks.json",
+                 ".gitleaks.toml", ".gitleaksignore", "tools/ruff.toml", ".ruff.toml", "pyproject.toml", ".gitattributes",
+                 "tools/pele_improve_loop.py", "tools/auto_improve.py", "AGENTS.md", ".alien-harness.sexp"):
+      with self.subTest(name=name):
+        self.assertEqual(check([name]), [f"taint: edited protected file {name}"])
+    self.assertEqual(check(["verify.py", "tools/pre_push_gate.py", "tests/test_x.py"]), [])
+
   def test_files_of_the_surrounding_checkout_are_never_taken(self):
     (self.root / "private.txt").write_text("not for the public\n")
     self.agent_also = lambda wt: (wt / ".git").rename(wt / "moved")
@@ -281,6 +287,29 @@ class LoopMergeTests(unittest.TestCase):
     self.assertNotIn("private.txt", files, out)
     self.assertIn("changed=['a.txt', 'moved']", out)
     self.assertEqual(git(self.root, "status", "--porcelain"), "?? private.txt")
+
+  def test_a_tag_or_a_moved_branch_does_not_decide_what_is_merged(self):
+    def tag(wt):
+      name = git(wt, "branch", "--show-current")
+      (wt / "hidden.txt").write_text("x\n")
+      git(wt, "add", "-A")
+      git(wt, "commit", "-qm", "hidden")
+      git(wt, "tag", name)
+      git(wt, "reset", "-q", "--hard", "HEAD^")
+      (wt / "a.txt").write_text("1\nimproved\n")
+    self.tests_also = tag
+    _code, out, _starts = self._main()
+    self.assertIn("PR merged", out)
+    self.assertEqual(git(self.remote, "ls-tree", "--name-only", "main").split(), [".gitignore", "a.txt"])
+
+  def test_a_missing_or_linked_worktree_gives_no_snapshot(self):
+    (self.root / "private.txt").write_text("x\n")
+    git(self.root, "worktree", "remove", "--force", str(self.wt))
+    with self.assertRaises(RuntimeError):
+      loop.auto_improve.collect_changes(self.root, self.wt, self.start)
+    self.wt.symlink_to(self.root)
+    with self.assertRaisesRegex(RuntimeError, "link"):
+      loop.auto_improve.collect_changes(self.root, self.wt, self.start)
 
   def test_git_settings_and_flags_cannot_hide_a_change(self):
     (self.root / ".github").mkdir()
@@ -349,8 +378,8 @@ class LoopMergeTests(unittest.TestCase):
       return subprocess.CompletedProcess([], 0, "", "")
     with mock.patch.object(loop.proc_tree, "run", reviewer), \
         mock.patch.object(loop.auto_improve, "_macos_tls_bridge_if_needed", lambda *a: contextlib.nullcontext("")):
-      loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS - 3) + "END", "", "deepseek", "m", "openai", "K")
-    self.assertIn("END", sent[0])
+      loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS - 9) + "LAST-LINE", "", "deepseek", "m", "openai", "K")
+    self.assertIn("LAST-LINE", sent[0])
 
   def test_the_pr_holds_exactly_what_was_checked(self):
     def commit(wt):

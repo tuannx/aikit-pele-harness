@@ -63,7 +63,7 @@ def kill_switch_active() -> tuple[bool, str]:
 
 # What decides whether a change passes, or tells the reviewer what to do: the agents that write
 # changes must not edit it.
-PROTECTED_DIRS = (".github/", ".githooks/", ".arcade-attest/", ".alien-harness/")
+PROTECTED_DIRS = (".github/", ".githooks/", ".arcade-attest/", ".alien-harness/", ".agents/")
 PROTECTED_FILES = ("tools/auto_improve.py", "tools/pele_improve_loop.py", ".alien-harness.sexp")
 PROTECTED_NAMES = (
     "AGENTS.md", "ruff.toml", ".ruff.toml", "pyproject.toml", ".gitleaks.toml", ".gitleaksignore", ".gitattributes",
@@ -82,11 +82,16 @@ def collect_changes(repo: Path, wt_dir: Path, base: str) -> tuple[list[str], str
   env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
   def git(*args: str) -> str:
-    out = subprocess.run(["git", *args], cwd=wt_dir, env=env, capture_output=True)
+    try:
+      out = subprocess.run(["git", *args], cwd=wt_dir, env=env, capture_output=True)
+    except OSError as exc:  # the worktree is gone
+      raise RuntimeError(str(exc)) from exc
     if out.returncode != 0:
       raise RuntimeError(f"git {args[0]}: {out.stderr.decode(errors='replace').strip()[-200:]}")
     return out.stdout.decode(errors="replace")  # not text=True, which would turn a lone CR into a new line
 
+  if wt_dir.is_symlink():
+    raise RuntimeError("the worktree was replaced by a link")
   with tempfile.TemporaryDirectory(prefix="pele-snapshot-") as tmp:
     # Name the repository. If the agent removed the worktree's .git, git would otherwise find the
     # checkout around it and take the files there. A new index ignores all flags set in the old one.

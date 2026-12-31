@@ -897,7 +897,7 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertGreaterEqual(len(pele_improve_loop.AUTO_PIT_CASCADE), 4)
     # Upstream tony-aikit/* must ALWAYS be refused by _pr_and_merge_to_main
     m_ok, p_ok, url, note = pele_improve_loop._pr_and_merge_to_main(
-        "improve/test", Path("/tmp/nonexistent"), "origin", "tony-aikit/aikit-pele-harness", "t", "b",
+        "improve/test", "0" * 40, Path("/tmp/nonexistent"), "origin", "tony-aikit/aikit-pele-harness", "t", "b",
     )
     self.assertFalse(m_ok)
     self.assertFalse(p_ok)
