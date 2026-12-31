@@ -384,6 +384,92 @@ class WorkflowAndGateTests(unittest.TestCase):
     )
     self.assertEqual(p3.returncode, 0)
 
+  @staticmethod
+  def _run_hooks_guard(mode, payload):
+    script = os.path.join(ROOT, "tools", "hooks_guard.py")
+    return subprocess.run(
+        [sys.executable, script, mode],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=10,
+    )
+
+  def test_hooks_guard_pre_gate_matrix(self):
+    # Non-write tools must never be path-gated (kills boolop And->Or on
+    # `tool_name in (...) and path`: the mutant would deny read-only calls).
+    r = self._run_hooks_guard("--pre", {"tool_name": "read", "tool_input": {"path": "taskbridge.py"}})
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    r = self._run_hooks_guard("--pre", {"tool": "read", "arguments": {"path": "artifacts/x.json"}})
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # ".env" keeps its leading dot after "./"-only normalization and is blocked.
+    r = self._run_hooks_guard("--pre", {"tool_name": "write", "tool_input": {"path": "./.env"}})
+    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    # Verifier taint branch is reachable: a dotfile path must keep its dot.
+    rec = ".arcade-attest/decision-record.json"
+    # content-only (no new_text) is denied -> kills boolop Or->And on the
+    # `args.get("content") or args.get("new_text")` extraction.
+    r = self._run_hooks_guard("--pre", {"tool_name": "write", "tool_input": {"path": rec, "content": "{}"}})
+    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+    # new_text-only is denied too (same Or->And, other operand).
+    r = self._run_hooks_guard("--pre", {"tool_name": "edit", "tool_input": {"path": rec, "new_text": "{}"}})
+    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+    # Weakening token present -> allowed (kills compare NotIn->In and
+    # boolop And->Or on `"no_new_smells" not in content and content`).
+    r = self._run_hooks_guard(
+        "--pre",
+        {"tool_name": "write", "tool_input": {"path": rec, "content": '{"no_new_smells": true}'}},
+    )
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    # Empty content is not a weakening -> allowed (kills boolop And->Or).
+    r = self._run_hooks_guard("--pre", {"tool_name": "write", "tool_input": {"path": rec, "content": ""}})
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # bash-only command gates: git push to main and kaggle submit are denied
+    # (kills boolop Or->And on `args.get("command") or ""`, which would blank
+    # every command and disable both denials).
+    r = self._run_hooks_guard("--pre", {"tool_name": "bash", "tool_input": {"command": "git push origin main"}})
+    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+    r = self._run_hooks_guard("--pre", {"tool_name": "bash", "tool_input": {"command": "kaggle competitions submit -f x"}})
+    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+    # A non-bash tool carrying the same string is not command-gated
+    # (kills compare Eq->NotEq on `if tool_name == "bash":`).
+    r = self._run_hooks_guard(
+        "--pre", {"tool_name": "read", "tool_input": {"command": "git push origin main"}},
+    )
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    # Benign bash is allowed.
+    r = self._run_hooks_guard("--pre", {"tool_name": "bash", "tool_input": {"command": "ls -la"}})
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+  def test_hooks_guard_post_syntax_gate(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bad = os.path.join(tmp, "bad.py")
+      good = os.path.join(tmp, "good.py")
+      Path(bad).write_text("def f(:\n", encoding="utf-8")
+      Path(good).write_text("def f():\n  return 1\n", encoding="utf-8")
+
+      # tool_name + tool_input only: both the `tool_name or tool` and the
+      # `tool_input or arguments` extractions must work (kills boolop Or->And
+      # on lines 75 and 76, whose mutants would blank the tool/args and allow).
+      r = self._run_hooks_guard("--post", {"tool_name": "write", "tool_input": {"path": bad}})
+      self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+      # Alternate alias keys with a JSON-string arguments blob.
+      r = self._run_hooks_guard("--post", {"tool": "edit", "arguments": json.dumps({"path": bad})})
+      self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+      # file_path alias.
+      r = self._run_hooks_guard("--post", {"tool_name": "edit_file", "tool_input": {"file_path": bad}})
+      self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+      # Valid Python and non-.py paths pass.
+      r = self._run_hooks_guard("--post", {"tool_name": "write", "tool_input": {"path": good}})
+      self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+      r = self._run_hooks_guard("--post", {"tool_name": "read", "tool_input": {"path": bad}})
+      self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+      r = self._run_hooks_guard("--post", {"tool_name": "bash", "tool_input": {"command": "true"}})
+      self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
   def test_verifier_taint_and_kill_switch(self):
     taints = auto_improve.check_verifier_taint(
         ["taskbridge.py", ".arcade-attest/decision-record.json"],

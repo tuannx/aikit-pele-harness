@@ -51,7 +51,12 @@ def check_pre(payload: dict):
   if SECRET_RE.search(raw_text):
     _deny("secret-like token detected in tool arguments (AGENTS.md #2)")
 
-  path = str(args.get("path") or args.get("file_path") or "").lstrip("./")
+  # Strip only a leading "./" (never a leading dot: ".env" and
+  # ".arcade-attest/..." must keep their dot so the guards below can match).
+  path = str(args.get("path") or args.get("file_path") or "")
+  while path.startswith("./"):
+    path = path[2:]
+  path = path.lstrip("/")
   if tool_name in ("write", "edit", "write_file", "edit_file") and path:
     for bad in FORBIDDEN_PATHS:
       if path == bad or path.startswith(bad) or path.endswith("/" + bad):
