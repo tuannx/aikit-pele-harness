@@ -134,6 +134,27 @@ class PyPitTests(unittest.TestCase):
       self.assertTrue(rep["delta_v1_minus_b0"]["cost_le_baseline"])
       self.assertEqual(rep["delta_v1_minus_b0"]["calls_delta"], -5)
 
+  def test_pele_deliverables_col_letter_and_render_cell_table(self):
+    import pele_deliverables  # noqa: E402
+    for idx, expected in ((1, "A"), (2, "B"), (26, "Z"), (27, "AA"), (52, "AZ"), (703, "AAA")):
+      self.assertEqual(pele_deliverables._col_letter(idx), expected, idx)
+    for bad in (0, -1):
+      with self.assertRaises(ValueError):
+        pele_deliverables._col_letter(bad)
+    # Boolean cached formula value and plain boolean cell both serialize true as 1.
+    self.assertEqual(
+        pele_deliverables._render_cell("B1", {"f": "A1>0", "v": True}),
+        '<c r="B1" t="b"><f>A1&gt;0</f><v>1</v></c>',
+    )
+    self.assertEqual(
+        pele_deliverables._render_cell("B2", False),
+        '<c r="B2" t="b"><v>0</v></c>',
+    )
+    self.assertEqual(
+        pele_deliverables._render_cell("B3", True),
+        '<c r="B3" t="b"><v>1</v></c>',
+    )
+
   def test_module_import_pins_tools_dir_at_sys_path_index_zero(self):
     import subprocess
     tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
