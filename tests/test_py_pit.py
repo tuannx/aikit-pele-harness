@@ -299,6 +299,53 @@ class PyPitTests(unittest.TestCase):
     self.assertEqual(lines[0], tools_dir)
     self.assertEqual(lines[1], "proc_tree")
 
+  def test_run_paired_bench_provider_table_and_python_bin(self):
+    import run_paired_bench  # noqa: E402
+    # Table pins every branch: explicit provider, provider=="auto"/empty falling
+    # through, Or->And on `(model or "")`, and In->NotIn on both model checks.
+    table = [
+        ("openai", "gemini-2.5", "openai"),
+        ("gemini", "gpt-4o", "gemini"),
+        ("auto", "gemini-2.5-flash", "gemini"),
+        ("", "Gemini Pro", "gemini"),
+        ("auto", "deepseek-chat", "deepseek"),
+        ("", "DeepSeek-V3", "deepseek"),
+        ("auto", "gpt-4o-mini", "auto"),
+        ("auto", "", "auto"),
+    ]
+    for provider, model, expected in table:
+      self.assertEqual(run_paired_bench._infer_provider(provider, model), expected, (provider, model))
+    # _python_bin must resolve the venv interpreter path via true directory joins
+    # (a Div->Mult mutation raises TypeError on Path * str).
+    root = Path(run_paired_bench.ROOT)
+    venv_py = root / ".venv" / "bin" / "python"
+    expected_py = str(venv_py) if venv_py.is_file() else sys.executable
+    self.assertEqual(run_paired_bench._python_bin(), expected_py)
+    self.assertEqual(run_paired_bench._default_min_interval("gemini"), "4.5")
+    self.assertEqual(run_paired_bench._default_min_interval("auto"), "0.2")
+
+  def test_run_paired_bench_import_pins_tools_dir_at_sys_path_index_zero(self):
+    import subprocess
+    tools_dir = os.path.realpath(os.path.join(ROOT, "tools"))
+    target = os.path.join(tools_dir, "run_paired_bench.py")
+    probe = (
+        "import importlib.util, sys;"
+        "spec = importlib.util.spec_from_file_location('rpb_probe', r'%s');"
+        "mod = importlib.util.module_from_spec(spec);"
+        "sys.modules['rpb_probe'] = mod;"
+        "spec.loader.exec_module(mod);"
+        "print(sys.path[0]);"
+        "print(mod.colab_batch.__name__)"
+    ) % target
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    self.assertEqual(proc.returncode, 0, proc.stderr)
+    lines = proc.stdout.strip().splitlines()
+    self.assertEqual(lines[0], tools_dir)
+    self.assertEqual(lines[1], "colab_batch")
+
   def test_mutant_spec_dataclass_is_frozen(self):
     import dataclasses
     spec = py_pit.MutantSpec(1, "int_const", 1, 0, "0->1", "x = 1\n")
