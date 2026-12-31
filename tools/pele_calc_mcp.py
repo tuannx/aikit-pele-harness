@@ -32,7 +32,8 @@ INSTRUCTIONS = (
     "convert units first when a tool already takes SI; (4) call "
     "eng_verify_numbers once at the end with all got/reference pairs; (5) never "
     "repeat a call with identical arguments - reuse the structuredContent you "
-    "already have."
+    "already have; (6) when a call errors, fix the argument or unit token the "
+    "error names in ONE retry instead of resending the same arguments."
 )
 
 # Unit conversion tables grouped by physical dimension (to canonical SI base).
