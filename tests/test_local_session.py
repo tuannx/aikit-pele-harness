@@ -80,6 +80,82 @@ class LocalSessionTests(unittest.TestCase):
       self.assertEqual(buf2.getvalue(), "")
       self.assertEqual(quiet.events, [("log", "hello")])
 
+  def test_exec_ok_flag_and_timeout_exit_code_contract(self):
+    """Kills the ok=True -> False and timed-out exit_code -1 -> 0 mutants."""
+    from unittest import mock
+
+    class _FakeProc:
+      returncode = 7
+
+      def __init__(self):
+        self.communicate_calls = 0
+        self.killed = False
+
+      async def communicate(self):
+        self.communicate_calls += 1
+        if self.communicate_calls == 1:
+          raise asyncio.TimeoutError()
+        return b"partial\n", None
+
+      def kill(self):
+        self.killed = True
+
+    with tempfile.TemporaryDirectory() as d:
+      s = local_session.LocalSession("x", d, quiet=True)
+      good = asyncio.run(s.exec("exit 0"))
+      self.assertIs(good["ok"], True)
+      self.assertIs(good["timed_out"], False)
+      self.assertEqual(good["exit_code"], 0)
+      fake = _FakeProc()
+
+      async def _fake_exec(*args, **kwargs):
+        return fake
+
+      with mock.patch.object(local_session.asyncio, "create_subprocess_exec",
+                              _fake_exec):
+        slow = asyncio.run(s.exec("sleep 5", timeout_sec=0.2))
+      self.assertIs(slow["ok"], True)
+      self.assertIs(slow["timed_out"], True)
+      self.assertEqual(slow["exit_code"], -1)
+      self.assertEqual(slow["output"], "partial\n")
+      self.assertIs(fake.killed, True)
+
+  def test_write_file_overwrites_by_default_and_reuses_existing_dirs(self):
+    """Kills the append=False -> True default and makedirs(exist_ok=True) mutants."""
+    with tempfile.TemporaryDirectory() as d:
+      s = local_session.LocalSession("x", d, quiet=True)
+      self.assertEqual(
+          asyncio.run(s.write_file("output/nested/a.txt", "first")), 5)
+      self.assertEqual(asyncio.run(s.read_file("output/nested/a.txt")), b"first")
+      # The parent directory already exists here: exist_ok=True must hold.
+      self.assertEqual(asyncio.run(s.write_file("output/nested/a.txt", "no!")), 3)
+      self.assertEqual(asyncio.run(s.read_file("output/nested/a.txt")), b"no!")
+      # An explicit append=True still appends.
+      self.assertEqual(
+          asyncio.run(s.write_file("output/nested/a.txt", "!!", append=True)), 5)
+      self.assertEqual(asyncio.run(s.read_file("output/nested/a.txt")), b"no!!!")
+
+  def test_log_prints_with_flush_enabled(self):
+    """Kills the flush=True -> False mutant on the harness log line."""
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+      s = local_session.LocalSession("x", d)
+      with mock.patch("builtins.print") as p:
+        asyncio.run(s.log("hi"))
+      p.assert_called_once_with("[harness] hi", flush=True)
+      self.assertEqual(s.events, [("log", "hi")])
+
+  def test_usage_defaults_add_no_tokens(self):
+    """Kills the input/output/cache_read default 0 -> 1 mutants."""
+    with tempfile.TemporaryDirectory() as d:
+      s = local_session.LocalSession("x", d, quiet=True)
+      asyncio.run(s.usage("m"))
+      self.assertEqual(s.tokens,
+                       {"input": 0, "output": 0, "cached": 0, "calls": 1})
+      asyncio.run(s.usage("m", 10, 20, 30))
+      self.assertEqual(s.tokens,
+                       {"input": 10, "output": 20, "cached": 30, "calls": 2})
+
   def test_truncation_boundary_is_strictly_greater_than_max_output(self):
     """Kills the len(text) > MAX_OUTPUT -> >= mutant."""
     with tempfile.TemporaryDirectory() as d:
