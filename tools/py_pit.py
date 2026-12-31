@@ -14,15 +14,16 @@ import ast
 import concurrent.futures
 import copy
 import json
-import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_tree  # noqa: E402
 
 BINOP_MUTATIONS = {
     ast.Add: ast.Sub,
@@ -160,19 +161,6 @@ def _copy_repo_for_worker(repo_root: Path, dest: Path):
   shutil.copytree(repo_root, dest, ignore=ignore, dirs_exist_ok=True)
 
 
-def _kill_process_group(pid: int) -> None:
-  """Kills an entire process group cleanly so mutated child/grandchild loops never orphan."""
-  try:
-    os.killpg(pid, signal.SIGKILL)
-  except ProcessLookupError:
-    pass
-  except PermissionError:
-    try:
-      os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-      pass
-
-
 def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
   proc = subprocess.Popen(
       test_cmd,
@@ -186,7 +174,7 @@ def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
     rc = proc.wait(timeout=timeout_sec)
     return "KILLED" if rc != 0 else "SURVIVED"
   except subprocess.TimeoutExpired:
-    _kill_process_group(proc.pid)
+    proc_tree.kill_tree(proc.pid)
     try:
       proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
@@ -194,7 +182,7 @@ def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
     return "TIMEOUT"
   finally:
     if proc.poll() is None:
-      _kill_process_group(proc.pid)
+      proc_tree.kill_tree(proc.pid)
 
 
 def classify_k_runs(statuses: list[str]) -> str:
