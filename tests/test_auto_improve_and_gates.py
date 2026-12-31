@@ -26,6 +26,8 @@ class WorkflowAndGateTests(unittest.TestCase):
     self.assertEqual(pre_push_gate.run_self_test(), 0)
     self.assertEqual(pre_push_gate.classify_tier(["serve.py", "docs/x.md"])[0], 3)
     self.assertEqual(pre_push_gate.classify_tier(["alien/pele_eng_kernel.aln"])[0], 2)
+    # Several Tier2 paths must still cap at Tier-2 (never escalate past 2).
+    self.assertEqual(pre_push_gate.classify_tier(["a.py", "b.py", "c.py"])[0], 2)
     self.assertEqual(pre_push_gate.classify_tier([".alien-harness/skills/x/SKILL.md"])[0], 1)
 
   def test_pre_push_gate_prefix_tier3_git_capture_and_changed_files_modes(self):
@@ -88,6 +90,57 @@ class WorkflowAndGateTests(unittest.TestCase):
       self.assertEqual(pre_push_gate._changed_files("staged", "main"), [])
     finally:
       pre_push_gate._git = real_git
+
+  def test_dir_density_and_secret_scan_edge_cases(self):
+    """Kills surviving mutants in check_dir_density and check_secrets_and_forbidden."""
+
+    class _FakeRes:
+      def __init__(self, returncode, stdout):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = ""
+
+    real_git = pre_push_gate._git
+    try:
+      cap = pre_push_gate.MAX_DIR_FILES
+      ok_dir = [f"dense/f{i}.txt" for i in range(cap)]
+      over_dir = [f"over/f{i}.txt" for i in range(cap + 1)]
+      root_files = [f"f{i}.txt" for i in range(cap + 1)]
+      pre_push_gate._git = lambda *a: _FakeRes(0, "\n".join(ok_dir + over_dir + root_files) + "\n")
+      viol = pre_push_gate.check_dir_density()
+      joined = "\n".join(viol)
+      # Exactly MAX_DIR_FILES is allowed (kills Gt->GtE on cnt > MAX_DIR_FILES).
+      self.assertFalse(any("dense" in v for v in viol), joined)
+      self.assertTrue(any("'over'" in v for v in viol), joined)
+      # Root-level files (empty dirname) bucket under "." (kills boolop Or->And on dirname or ".").
+      self.assertTrue(any(v.startswith("dir-density: '.'") for v in viol), joined)
+      # Non-zero git status yields no violations (kills NotEq->Eq and int_const 0->1).
+      pre_push_gate._git = lambda *a: _FakeRes(1, "\n".join(over_dir) + "\n")
+      self.assertEqual(pre_push_gate.check_dir_density(), [])
+    finally:
+      pre_push_gate._git = real_git
+
+    # Token assembled at runtime so this tracked file stays free of the literal pattern.
+    tok = "AI" + "za" + "Q" * 24
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_root = Path(tmp)
+      (tmp_root / "tools").mkdir()
+      (tmp_root / "tools" / "pre_push_gate.py").write_text(tok, encoding="utf-8")
+      (tmp_root / "clean.py").write_text("x = 1\n", encoding="utf-8")
+      real_root = pre_push_gate.ROOT
+      pre_push_gate.ROOT = tmp_root
+      try:
+        # Skip-listed gate tools are never scanned (kills compare In->NotIn on the skip tuple).
+        self.assertEqual(pre_push_gate.check_secrets_and_forbidden(["tools/pre_push_gate.py"]), [])
+        # ROOT / rel path join (kills binop Div->Mult) with a clean existing file.
+        self.assertEqual(pre_push_gate.check_secrets_and_forbidden(["clean.py"]), [])
+        # A missing path must short-circuit on is_file() before stat() (kills boolop And->Or).
+        self.assertEqual(pre_push_gate.check_secrets_and_forbidden(["missing.py"]), [])
+        # Positive control: an actual token in a scanned file is still reported.
+        (tmp_root / "leak.py").write_text("k = " + tok + "\n", encoding="utf-8")
+        self.assertTrue(pre_push_gate.check_secrets_and_forbidden(["leak.py"]))
+      finally:
+        pre_push_gate.ROOT = real_root
 
   def test_hooks_guard_blocks_taskbridge_and_secrets_and_allows_normal(self):
     script = os.path.join(ROOT, "tools", "hooks_guard.py")
