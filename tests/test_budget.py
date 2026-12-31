@@ -2,8 +2,10 @@
 # Copyright (c) 2026 AI Kit LLC
 """Verification-budget tests: gap feedback must be able to unlock extra calls."""
 import asyncio
+import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -14,6 +16,53 @@ os.environ.setdefault("OPENAI_API_KEY", "not-a-real-key")
 
 import serve  # noqa: E402
 from local_session import LocalSession  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+  sys.path.insert(0, ROOT)
+
+# Environment keys serve.py reads once, at import time. None means "unset".
+SERVE_ENV_KEYS = (
+    "MODEL_NAME",
+    "REASONING_EFFORT",
+    "SEND_REASONING_EFFORT",
+    "MAX_OUTPUT_TOKENS",
+)
+SERVE_PROBE = "serve_import_probe"
+
+
+def load_serve(env):
+  """Imports serve.py fresh under `env` and returns the throwaway module.
+
+  serve.py derives IS_DEEPSEEK, EFFORT, SEND_REASONING_EFFORT and
+  MAX_OUTPUT_TOKENS from the environment exactly once, at import, so those
+  derivations can only be exercised by loading the module again under a
+  controlled environment. A private module name keeps the shared `serve`
+  module (used by every other test) untouched, and __name__ != "__main__"
+  keeps the entry point from running.
+  """
+  saved_env = {key: os.environ.get(key) for key in SERVE_ENV_KEYS}
+  saved_module = sys.modules.get(SERVE_PROBE)
+  for key in SERVE_ENV_KEYS:
+    os.environ.pop(key, None)
+  os.environ.update({k: v for k, v in env.items() if v is not None})
+  try:
+    spec = importlib.util.spec_from_file_location(
+        SERVE_PROBE, os.path.join(ROOT, "serve.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[SERVE_PROBE] = module
+    spec.loader.exec_module(module)
+    return module
+  finally:
+    if saved_module is None:
+      sys.modules.pop(SERVE_PROBE, None)
+    else:
+      sys.modules[SERVE_PROBE] = saved_module
+    for key, value in saved_env.items():
+      if value is None:
+        os.environ.pop(key, None)
+      else:
+        os.environ[key] = value
 
 
 def tool_call(command="true", call_id="call_1"):
@@ -233,6 +282,72 @@ class VerificationBudgetTests(unittest.IsolatedAsyncioTestCase):
     )
     self.assertFalse(retry)
     self.assertIn("not enough time", "\n".join(session.logs))
+
+
+class ServeModelConfigTests(unittest.TestCase):
+  """Import-time model config must follow MODEL_NAME and the env overrides."""
+
+  def test_is_deepseek_flag_tracks_the_model_name(self):
+    self.assertTrue(load_serve({"MODEL_NAME": "deepseek-chat"}).IS_DEEPSEEK)
+    self.assertFalse(load_serve({"MODEL_NAME": "gemini-helium"}).IS_DEEPSEEK)
+
+  def test_effort_defaults_to_max_only_for_max_effort_models(self):
+    self.assertEqual(load_serve({"MODEL_NAME": "claude-opus-4"}).EFFORT, "max")
+    # Every max-effort marker present: `any(...)` must still answer max.
+    self.assertEqual(
+        load_serve({"MODEL_NAME": "claude-glm-gpt-6-deepseek-v4"}).EFFORT,
+        "max",
+    )
+    self.assertEqual(load_serve({"MODEL_NAME": "gemini-helium"}).EFFORT, "high")
+
+  def test_reasoning_effort_env_overrides_the_model_default(self):
+    self.assertEqual(
+        load_serve({
+            "MODEL_NAME": "claude-opus-4",
+            "REASONING_EFFORT": "low",
+        }).EFFORT,
+        "low",
+    )
+    self.assertEqual(
+        load_serve({
+            "MODEL_NAME": "gemini-helium",
+            "REASONING_EFFORT": "low",
+        }).EFFORT,
+        "low",
+    )
+
+  def test_deepseek_needs_the_explicit_reasoning_effort_opt_in(self):
+    self.assertFalse(
+        load_serve({
+            "MODEL_NAME": "deepseek-chat",
+            "SEND_REASONING_EFFORT": "0",
+        }).SEND_REASONING_EFFORT
+    )
+    self.assertTrue(
+        load_serve({
+            "MODEL_NAME": "deepseek-chat",
+            "SEND_REASONING_EFFORT": "1",
+        }).SEND_REASONING_EFFORT
+    )
+    # Other providers always send reasoning_effort.
+    self.assertTrue(
+        load_serve({
+            "MODEL_NAME": "gemini-helium",
+            "SEND_REASONING_EFFORT": "0",
+        }).SEND_REASONING_EFFORT
+    )
+
+  def test_only_deepseek_chat_defaults_to_the_small_output_cap(self):
+    self.assertEqual(
+        load_serve({"MODEL_NAME": "deepseek-chat"}).MAX_OUTPUT_TOKENS, 8192)
+    self.assertEqual(
+        load_serve({"MODEL_NAME": "deepseek-reasoner"}).MAX_OUTPUT_TOKENS,
+        32000,
+    )
+    self.assertEqual(
+        load_serve({"MODEL_NAME": "deepseek-v4"}).MAX_OUTPUT_TOKENS, 32000)
+    self.assertEqual(
+        load_serve({"MODEL_NAME": "gemini-helium"}).MAX_OUTPUT_TOKENS, 32000)
 
 
 if __name__ == "__main__":
