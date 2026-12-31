@@ -317,6 +317,69 @@ class PyPitTests(unittest.TestCase):
     self.assertIn('line = getattr(node, "lineno", 0)', src)
     self.assertIn('col = getattr(node, "col_offset", 0)', src)
 
+  def test_pit_triage_enclosing_func_lineless_node_falls_back_to_line_zero(self):
+    import ast
+    import pit_triage  # noqa: E402
+    # `lineno` is deliberately absent, so the getattr fallback (0) is the only
+    # binder: line 0 must resolve to the node name, not "<module>".
+    node = ast.FunctionDef(
+        name="ghost",
+        args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+        body=[],
+        decorator_list=[],
+    )
+    node.end_lineno = 0
+    tree = ast.Module(body=[node], type_ignores=[])
+    self.assertEqual(pit_triage._enclosing_func(tree, 0), "ghost")
+    self.assertEqual(pit_triage._enclosing_func(tree, 1), "<module>")
+
+  def test_pit_triage_survivor_context_edges(self):
+    import pit_triage  # noqa: E402
+    src = "a0 = 0\na1 = 1\na2 = 2\na3 = 3\na4 = 4\na5 = 5\n"
+    sentinel = "  (no surviving mutants)"
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      (td_p / "mod.py").write_text(src, encoding="utf-8")
+      # Empty survivor list or missing source file -> sentinel message, never a crash.
+      self.assertEqual(pit_triage.build_survivor_context(td_p, "mod.py", []), sentinel)
+      self.assertEqual(pit_triage.build_survivor_context(td_p, "gone.py", [{"line": 1}]), sentinel)
+      # Zero / missing survivor line numbers are skipped entirely (no block emitted).
+      self.assertEqual(pit_triage.build_survivor_context(td_p, "mod.py", [{"line": 0}]), "")
+      self.assertEqual(pit_triage.build_survivor_context(td_p, "mod.py", [{"line": None}]), "")
+      # Line 1 with radius 2 clamps the window to lines 1..3 (never line 0, never a negative range).
+      first = pit_triage.build_survivor_context(
+          td_p, "mod.py", [{"line": 1, "kind": "int_const", "description": "1->0"}], radius=2,
+      )
+      self.assertEqual(
+          first,
+          "  - mod.py:1 in `<module>` [int_const] 1->0\n"
+          "    >    1: a0 = 0\n"
+          "         2: a1 = 1\n"
+          "         3: a2 = 2",
+      )
+      # Duplicate survivor lines collapse to a single block.
+      dup = pit_triage.build_survivor_context(td_p, "mod.py", [{"line": 3}, {"line": 3}], radius=1)
+      self.assertEqual(dup.count("mod.py:3"), 1)
+      self.assertEqual(
+          dup,
+          "  - mod.py:3 in `<module>` [?] \n"
+          "         2: a1 = 1\n"
+          "    >    3: a2 = 2\n"
+          "         4: a3 = 3",
+      )
+      # limit=1 stops after the first block even when more distinct lines survive.
+      capped = pit_triage.build_survivor_context(
+          td_p, "mod.py", [{"line": 2}, {"line": 5}], limit=1, radius=1,
+      )
+      self.assertEqual(capped.count("mod.py:"), 1)
+      self.assertEqual(
+          capped,
+          "  - mod.py:2 in `<module>` [?] \n"
+          "         1: a0 = 0\n"
+          "    >    2: a1 = 1\n"
+          "         3: a2 = 2",
+      )
+
 
 if __name__ == "__main__":
   unittest.main()
