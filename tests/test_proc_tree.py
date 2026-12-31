@@ -98,7 +98,7 @@ class ProcTreeTests(unittest.TestCase):
         "time.sleep(60)")])
     self._assert_all_gone()
 
-  def test_second_interrupt_leaves_nothing_stopped(self):
+  def test_failure_while_searching_leaves_nothing_stopped(self):
     with mock.patch.object(proc_tree, "_processes", side_effect=KeyboardInterrupt):
       with self.assertRaises(KeyboardInterrupt):
         proc_tree.run(f"echo $$ > {self.dir}/spin; sleep 60", shell=True, timeout=1)
@@ -118,6 +118,35 @@ class ProcTreeTests(unittest.TestCase):
         for path in self.dir.glob("*"):
           path.unlink()
 
+  def test_second_signal_during_the_search_still_kills_other_sessions(self):
+    real = proc_tree._processes
+    sent = []
+
+    def interrupted():
+      if not sent:
+        sent.append(1)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.05)
+      return real()
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    self.addCleanup(signal.signal, signal.SIGINT, old)
+    with mock.patch.object(proc_tree, "_processes", interrupted):
+      with self.assertRaises(KeyboardInterrupt):
+        proc_tree.run([sys.executable, "-c", RUNNER, str(self.dir)], timeout=4)
+    self._assert_all_gone()
+
+  def test_interrupt_after_the_leader_exited_kills_its_background_child(self):
+    def interrupt():
+      self._pid("spin")
+      time.sleep(0.3)
+      signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    self.addCleanup(signal.signal, signal.SIGINT, old)
+    threading.Thread(target=interrupt, daemon=True).start()
+    with self.assertRaises(KeyboardInterrupt):
+      proc_tree.run(f"sleep 60 & echo $! > {self.dir}/spin", shell=True, timeout=30)
+    self.assertFalse(alive(self._pid("spin"), wait_sec=5))
+
   def test_an_ignored_hangup_stays_ignored(self):
     old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     term = signal.getsignal(signal.SIGTERM)
@@ -126,7 +155,7 @@ class ProcTreeTests(unittest.TestCase):
     proc_tree.exit_on_signals()
     self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
-  def test_does_not_signal_a_pid_it_already_waited_for(self):
+  def test_does_not_walk_the_tree_of_a_pid_it_already_waited_for(self):
     with mock.patch.object(proc_tree, "kill_tree") as kill:
       with self.assertRaises(UnicodeDecodeError):
         proc_tree.run("printf '\\377'", shell=True, timeout=10)

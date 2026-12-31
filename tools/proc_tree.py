@@ -10,7 +10,7 @@ reach other sessions either, so this walks the whole tree. Python stdlib only.
 
 One case cannot be seen from outside: a background process whose parent and whole session leader
 have already exited has no link left to the tree. alien-harness kills each command's group itself
-when that command ends, so its commands do not leave such processes behind.
+when that command ends, so its commands leave none behind unless they start a session of their own.
 """
 import os
 import signal
@@ -77,6 +77,9 @@ def kill_tree(root: int) -> None:
   `root` must be a child of this process started with `start_new_session=True` and not yet waited
   for, so its pid cannot belong to anything else.
   """
+  # A second Ctrl-C or SIGTERM must wait: commands in other sessions are lost if the search is cut
+  # short. `ps` inherits the mask, so it is safe from the signal too.
+  held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
   stopped = {root}
   try:
     # Stop first, kill later: a stopped process can neither start new children nor exit and orphan them.
@@ -92,10 +95,11 @@ def kill_tree(root: int) -> None:
     print(f"proc_tree: cannot list processes ({exc}); commands in other sessions may keep running",
           file=sys.stderr)
   finally:
-    # Also after a second Ctrl-C, or the stopped processes would stay stopped forever.
+    # Whatever went wrong above, or the stopped processes would stay stopped forever.
     _signal(root, signal.SIGKILL, os.killpg)
     for pid in stopped:
       _signal(pid, signal.SIGKILL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def run(cmd, *, timeout: float, input: str | None = None, cwd: str | None = None,
@@ -115,8 +119,11 @@ def run(cmd, *, timeout: float, input: str | None = None, cwd: str | None = None
     out, err = proc.communicate(input, timeout=timeout)
   except BaseException:
     try:
-      if proc.returncode is None:  # once waited for, the pid may belong to someone else
+      if proc.returncode is None:
         kill_tree(proc.pid)
+      else:
+        # Already waited for, so the pid itself may be reused, but not while its group has members.
+        _signal(proc.pid, signal.SIGKILL, os.killpg)
     finally:
       for stream in (proc.stdin, proc.stdout, proc.stderr):
         if stream is not None:
