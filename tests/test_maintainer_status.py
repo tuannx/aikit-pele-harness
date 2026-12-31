@@ -3,16 +3,24 @@
 """The maintainer report must show the verified 8-task goal, not the stale 6-task one."""
 import contextlib
 import datetime as dt
+import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
+import types
 import unittest
 from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import maintainer_status  # noqa: E402
+# PATH="" keeps the import side-effect free: no gh CLI, no network, no machine state on disk.
+with mock.patch.dict(os.environ, {"PATH": ""}):
+    try:
+        import maintainer_status  # noqa: E402
+    except SystemExit as _exc:  # a mutated __main__ guard runs the report on import
+        raise AssertionError(f"importing tools/maintainer_status.py exited: {_exc!r}") from _exc
 
 
 class MaintainerStatusTests(unittest.TestCase):
@@ -130,6 +138,68 @@ class MaintainerStatusTests(unittest.TestCase):
         self.assertNotIn("bbbbbbb", out)
         self.assertNotIn("run/two", out)
         self.assertNotIn("Main is red", out)
+
+    # --- open issue/PR tag table: kills age Sub->Add, negate_drop, GtE->Gt ---
+
+    @staticmethod
+    def _frozen_now(at):
+        real_dt = dt.datetime
+
+        class _Frozen(real_dt):
+            @classmethod
+            def now(cls, tz=None):
+                return at.astimezone(tz) if tz else at
+
+        return mock.patch.object(maintainer_status, "dt",
+                                 types.SimpleNamespace(datetime=_Frozen, timezone=dt.timezone))
+
+    def test_open_item_tags_table(self):
+        now = dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.timezone.utc)
+        # (labels, updatedAt, expected trailing tags, forbidden substrings)
+        cases = [
+            (["bug"], "2026-05-26T12:00:00Z", "", ["needs-label", "stale"]),          # age 6d: not stale
+            ([], "2026-05-26T12:00:00Z", "needs-label", ["stale"]),                  # empty labels tagged
+            (["bug"], "2026-05-25T12:00:00Z", "stale 7d", ["needs-label"]),          # age == 7d is stale
+            ([], "2026-05-24T12:00:00Z", "needs-label stale 8d", []),                # age 8d, both tags
+        ]
+        for labels, updated, wanted, forbidden in cases:
+            item = {"number": 7, "title": "t", "updatedAt": updated,
+                    "labels": [{"name": n} for n in labels], "author": {"login": "alice"}}
+
+            def fake_gh(*args, _item=item):
+                return [_item] if args[0] in ("issue", "pr") else []
+
+            with self._frozen_now(now):
+                rc, out = self._run_report(fake_gh)
+            self.assertEqual(rc, 0)
+            item_lines = [ln for ln in out.splitlines() if ln.startswith("- #7 ")]
+            self.assertEqual(len(item_lines), 2, f"labels={labels} updatedAt={updated}")
+            tail = " ".join(f"(alice) {wanted}".split())
+            for ln in item_lines:
+                self.assertTrue(" ".join(ln.split()).endswith(tail),
+                                f"labels={labels} updatedAt={updated}: {ln!r} !~ {tail!r}")
+                for tok in forbidden:
+                    self.assertNotIn(tok, ln, f"labels={labels} updatedAt={updated}: {ln!r}")
+
+    # --- __main__ guard: kills the module-level Eq->NotEq mutant --------------
+
+    def test_script_entrypoint_runs_report_and_import_does_not(self):
+        script = os.path.join(ROOT, "tools", "maintainer_status.py")
+        env = dict(os.environ, PATH="")  # gh absent -> offline, deterministic report
+        proc = subprocess.run([sys.executable, script], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Eight-task average", proc.stdout)
+
+        # importing the module must never execute the report
+        spec = importlib.util.spec_from_file_location("maintainer_status_import_probe", script)
+        probe = importlib.util.module_from_spec(spec)
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"PATH": ""}):  # no gh CLI even if the guard misfires
+            with contextlib.redirect_stdout(buf):
+                spec.loader.exec_module(probe)
+        self.assertEqual(buf.getvalue(), "")
+        self.assertTrue(callable(probe.main))
 
 
 if __name__ == "__main__":
