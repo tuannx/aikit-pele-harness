@@ -90,6 +90,40 @@ class BuiltinToolTests(unittest.IsolatedAsyncioTestCase):
       self.assertIn("must be true or false", bad)
       self.assertEqual(await session.read_file("text.txt"), b"Z")
 
+  async def test_truthy_append_strings_append_instead_of_overwriting(self):
+    with tempfile.TemporaryDirectory() as d:
+      session = LocalSession("x", d, quiet=True)
+      await session.write_file("log.txt", "a")
+      out = await serve.run_tool(session, call(
+          "write_file", path="log.txt", content="b", append="true"))
+      self.assertIn("wrote 2 bytes", out)
+      out = await serve.run_tool(session, call(
+          "write_file", path="log.txt", content="c", append="1"))
+      self.assertIn("wrote 3 bytes", out)
+      self.assertEqual(await session.read_file("log.txt"), b"abc")
+
+  def test_bool_arg_accepts_booleans_and_true_false_strings(self):
+    self.assertIs(serve.bool_arg({"flag": True}, "flag"), True)
+    self.assertIs(serve.bool_arg({"flag": "true"}, "flag"), True)
+    self.assertIs(serve.bool_arg({"flag": " 1 "}, "flag"), True)
+    self.assertIs(serve.bool_arg({"flag": False}, "flag"), False)
+    self.assertIs(serve.bool_arg({"flag": "false"}, "flag"), False)
+    self.assertIs(serve.bool_arg({"flag": "0"}, "flag"), False)
+    self.assertIs(serve.bool_arg({}, "flag"), False)
+    with self.assertRaises(ValueError):
+      serve.bool_arg({"flag": "maybe"}, "flag")
+
+  def test_unique_name_stays_within_sixty_four_chars_on_collision(self):
+    base = "n" * 64
+    taken = {base}
+    second = serve.unique_name(base, taken)
+    self.assertEqual(second, "n" * 62 + "_2")
+    self.assertEqual(len(second), 64)
+    taken = {base} | {"n" * 62 + f"_{n}" for n in range(2, 10)}
+    tenth = serve.unique_name(base, taken)
+    self.assertEqual(tenth, "n" * 61 + "_10")
+    self.assertEqual(len(tenth), 64)
+
   async def test_binary_read_file_is_described_not_dumped(self):
     with tempfile.TemporaryDirectory() as d:
       session = LocalSession("x", d, quiet=True)
