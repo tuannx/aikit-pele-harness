@@ -79,9 +79,10 @@ def kill_tree(root: int) -> None:
   """
   # A second Ctrl-C or SIGTERM must wait: commands in other sessions are lost if the search is cut
   # short. `ps` inherits the mask, so it is safe from the signal too.
-  held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+  held = signal.pthread_sigmask(signal.SIG_BLOCK, ())
   stopped = {root}
   try:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
     # Stop first, kill later: a stopped process can neither start new children nor exit and orphan them.
     _signal(root, signal.SIGSTOP)
     while True:
@@ -120,7 +121,11 @@ def run(cmd, *, timeout: float, input: str | None = None, cwd: str | None = None
   except BaseException:
     try:
       if proc.returncode is None:
-        kill_tree(proc.pid)
+        try:
+          kill_tree(proc.pid)
+        except (KeyboardInterrupt, SystemExit):
+          kill_tree(proc.pid)  # a signal that was already pending cut the first try short
+          raise
       else:
         # Already waited for, so the pid itself may be reused, but not while its group has members.
         _signal(proc.pid, signal.SIGKILL, os.killpg)

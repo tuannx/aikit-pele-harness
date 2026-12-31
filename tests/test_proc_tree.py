@@ -108,12 +108,15 @@ class ProcTreeTests(unittest.TestCase):
     script = (f"import sys; sys.path.insert(0, {os.path.join(ROOT, 'tools')!r}); import proc_tree\n"
               "proc_tree.exit_on_signals()\n"
               f"proc_tree.run([sys.executable, '-c', {RUNNER!r}, {str(self.dir)!r}], timeout=60)")
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-      with self.subTest(sig=sig):
+    both = (signal.SIGTERM, signal.SIGHUP)
+    for sigs in ((signal.SIGTERM,), (signal.SIGHUP,), both, both, both):
+      with self.subTest(sigs=sigs):
         caller = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
         self._pid("spin")
-        os.killpg(caller.pid, sig)
-        self.assertEqual(caller.wait(timeout=20), 128 + sig)
+        self.addCleanup(caller.kill)
+        for sig in sigs:
+          os.killpg(caller.pid, sig)
+        self.assertIn(caller.wait(timeout=20), [128 + sig for sig in sigs])
         self._assert_all_gone()
         for path in self.dir.glob("*"):
           path.unlink()
