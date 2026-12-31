@@ -96,6 +96,44 @@ class PyPitTests(unittest.TestCase):
         "cmd": "/aikit-pele-harness/.venv/bin/python -m unittest tests/test_auto_improve_and_gates.py",
     }))
 
+  def test_pele_deliverables_pit_triage_and_paired_summary(self):
+    import zipfile
+    import pele_deliverables  # noqa: E402
+    import pit_triage  # noqa: E402
+    import run_paired_bench  # noqa: E402
+
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      xlsx = pele_deliverables.write_xlsx(
+          td_p / "out.xlsx",
+          {"Summary": [["Item", "Value"], ["A", 10.5], ["Total", {"f": "SUM(B2:B2)", "v": 10.5}]]},
+      )
+      with zipfile.ZipFile(xlsx) as zf:
+        xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        self.assertIn("<f>SUM(B2:B2)</f><v>10.5</v>", xml)
+      jp = pele_deliverables.write_json_checked(td_p / "results.json", {"a": 1.0}, required_keys=["a"])
+      with self.assertRaises(ValueError):
+        pele_deliverables.write_json_checked(td_p / "bad.json", {"a": float("nan")})
+      zp = pele_deliverables.write_zip_checked(td_p / "sub.zip", {"results.json": jp})
+      with zipfile.ZipFile(zp) as zf:
+        self.assertIn("results.json", zf.namelist())
+
+      ctx = pit_triage.build_survivor_context(
+          ROOT, "verify.py", [{"line": 20, "kind": "compare", "description": "< -> <="}], limit=2, radius=2,
+      )
+      self.assertIn("verify.py:20", ctx)
+      self.assertIn(">", ctx)
+
+      rep = run_paired_bench.summarize_paired(
+          [
+              {"arm": "b0", "task": "t1", "score": 1.0, "calls": 10, "cost_usd": 0.02},
+              {"arm": "v1", "task": "t1", "score": 1.0, "calls": 5, "cost_usd": 0.01},
+          ],
+          ("t1",),
+      )
+      self.assertTrue(rep["delta_v1_minus_b0"]["cost_le_baseline"])
+      self.assertEqual(rep["delta_v1_minus_b0"]["calls_delta"], -5)
+
 
 if __name__ == "__main__":
   unittest.main()

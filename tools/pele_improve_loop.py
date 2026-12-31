@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import auto_improve  # noqa: E402
 import colab_batch  # noqa: E402
+import pit_triage  # noqa: E402
 import proc_tree  # noqa: E402
 import py_pit  # noqa: E402
 
@@ -410,13 +411,11 @@ def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
 
 
 def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_notes: list[str]) -> str:
-  """Builds a concrete, evidence-grounded prompt for alien-harness in one loop round."""
+  """Builds a concrete, script-first, evidence-grounded prompt for alien-harness in one loop round."""
   pit_target = baseline.get("py_pit_target", "verify.py")
   pit_tests = PIT_TARGETS.get(pit_target, "tests/test_verify_paths.py tests/test_verify_formats.py")
   survs = baseline.get("py_pit_survivors") or []
-  surv_lines = "\n".join(
-      f"  - {pit_target}:{s['line']} [{s['kind']}] {s['description']}" for s in survs[:8]
-  ) or "  - (none)"
+  surv_context = pit_triage.build_survivor_context(ROOT, pit_target, survs, limit=6, radius=5)
   live_info = baseline.get("live_pele")
   live_summary = (
       f"mean_score={live_info.get('mean_score')}, total_calls={live_info.get('total_calls')}, "
@@ -425,23 +424,24 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
   )
   prior = "\n".join(f"  - {n}" for n in failed_notes[-4:]) or "  - (none)"
   return (
-      f"Closed-loop PELE harness improvement round {round_idx} (role={role}).\n"
+      f"Closed-loop PELE harness improvement round {round_idx} (role={role}, script-first mode).\n"
       f"Baseline metrics: py_pit({pit_target})={baseline.get('py_pit_bps', 0)} bps, "
       f"alien_pit={baseline.get('alien_pit_bps', 0)} bps, live_pele=({live_summary}).\n"
-      f"Top surviving {pit_target} mutants:\n{surv_lines}\n"
+      f"Pre-triaged surviving {pit_target} mutants (with exact source snippets):\n{surv_context}\n"
       f"Prior discarded attempts (do NOT repeat):\n{prior}\n\n"
-      "Instructions:\n"
-      "1. Use the `read` tool to inspect the relevant file(s) first, then use `edit` to apply ONE small, surgical improvement:\n"
-      f"   - If role=conservative-repair: add targeted unit tests in {pit_tests} to kill the surviving "
-      f"{pit_target} mutants listed above (do NOT add new test files that increase local_session.py fan-in).\n"
-      "   - If role=independent-exploration: improve serve.py tool guidance/pacing or tools/pele_calc_mcp.py "
-      "accuracy/ergonomics to reduce PELE model calls while preserving 100% score.\n"
-      "   - If role=adversarial-audit: fix edge-case bugs in verify.py or tools/pele_calc_mcp.py with regression tests.\n"
-      f"2. Use `bash` to run `.venv/bin/python -m unittest {pit_tests}` "
-      "(or `python3 -m unittest ...`) and confirm 0 errors.\n"
+      "Instructions (prioritize scripting & minimal turns):\n"
+      "1. Use the pre-triaged snippets above — do NOT waste turns reading entire 1000-line files. "
+      "Read only the exact target test section, then apply ONE surgical, script-friendly improvement:\n"
+      f"   - If role=conservative-repair: add compact, deterministic table-driven / parameterized tests in {pit_tests} "
+      f"to kill ALL surviving {pit_target} mutants shown above in ONE edit (do NOT add new test files that increase local_session.py fan-in).\n"
+      "   - If role=independent-exploration: add reusable scripting helpers (e.g., deterministic CLI/batch helpers in tools/) "
+      "or tighten serve.py script-first guidance to cut PELE model calls while preserving 100% score.\n"
+      "   - If role=adversarial-audit: fix edge-case bugs in target module or tools/ with scripted regression tests.\n"
+      f"2. Run ONE compound `bash` verification command: "
+      f"`.venv/bin/python -m unittest {pit_tests} && .venv/bin/ruff check {pit_target} {pit_tests}`.\n"
       "3. NEVER edit taskbridge.py, .arcade-attest/decision-record.json, or published competition results/.\n"
-      "4. Do NOT emit a planning-only message before finishing; immediately invoke tools (`read`, `edit`, `bash`) "
-      "and keep working until you have modified at least one file with `edit` and verified tests pass."
+      "4. Do NOT emit a planning-only message; immediately invoke tools (`read`, `edit`, `bash`) "
+      "until you have modified at least one file with `edit` and confirmed tests + ruff pass."
   )
 
 
