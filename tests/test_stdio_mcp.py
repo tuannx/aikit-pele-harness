@@ -133,6 +133,38 @@ class StdioMCPTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await gateway.close()
 
+    async def test_an_empty_url_does_not_shadow_a_stdio_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            session = LocalSession(
+                "x", d, quiet=True,
+                mcp_servers=[{**server_spec("fixture"), "url": ""}])
+            gateway = serve.MCPGateway(session)
+            try:
+                await gateway.connect()
+                self.assertEqual(gateway.mode, "direct")
+                self.assertEqual(
+                    [t["function"]["name"] for t in gateway.tool_specs()],
+                    ["fixture__lookup", "fixture__add"])
+                self.assertEqual(
+                    await gateway.invoke("fixture__add", {"a": 1, "b": 2}), "3")
+            finally:
+                await gateway.close()
+
+    async def test_discovery_never_mixes_up_command_and_url_specs(self):
+        with tempfile.TemporaryDirectory() as d:
+            session = LocalSession(
+                "x", d, quiet=True,
+                mcp_servers=[{"name": "bad", "command": 123}])
+            gateway = serve.MCPGateway(session)
+            try:
+                prompt = await gateway.connect()
+            finally:
+                await gateway.close()
+            self.assertEqual(prompt, "")
+            self.assertEqual(gateway.mode, "none")
+            self.assertEqual(gateway.by_name, {})
+            self.assertEqual(d_logs(session), [])
+
     async def test_solve_reaps_stdio_servers_when_it_returns(self):
         class Message:
             def __init__(self, content):
@@ -230,6 +262,35 @@ class _SilentProcess(_LoopbackProcess):
         self.received.append(data)
 
 
+class _LateStderrProcess(_LoopbackProcess):
+    """A child whose stderr looks absent at first glance, then is a live pipe.
+
+    A guard that inspects stderr exactly once must give up on this child;
+    only a guard that skips the check would read the queued chunk.
+    """
+
+    def __init__(self, chunks):
+        super().__init__()
+        self._pipe = _OneShotStderr(chunks)
+        self._looks = 0
+
+    @property
+    def stderr(self):
+        self._looks += 1
+        return None if self._looks == 1 else self._pipe
+
+
+class _BlockedStderr:
+    """A stderr pipe whose read never returns, keeping the drain task pending."""
+
+    def __init__(self):
+        self.reading = asyncio.Event()
+
+    async def read(self, _size):
+        self.reading.set()
+        await asyncio.Event().wait()
+
+
 class _PingFirstProcess(_LoopbackProcess):
     """A child that emits a server->client request before answering a client call."""
 
@@ -322,6 +383,12 @@ class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
         await server._drain_stderr()
         self.assertIn("fatal: bad config", server._stderr_tail)
 
+    async def test_stderr_drain_gives_up_on_a_child_without_a_stderr_pipe(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        server.proc = _LateStderrProcess([b"never a real tail\n", b""])
+        await server._drain_stderr()
+        self.assertEqual(server._stderr_tail, "")
+
     async def test_early_exit_error_quotes_the_stderr_tail(self):
         server = self.stdio_server(session=SimpleNamespace(workdir=None))
         server.proc = _SilentProcess([b"fatal: bad config\n", b""])
@@ -407,6 +474,25 @@ class StdioMCPServerTests(unittest.IsolatedAsyncioTestCase):
             await other.rpc("tools/list")
         self.assertFalse(other._closed)
         self.assertIs(other.proc, proc)
+
+    async def test_close_cancels_a_still_running_stderr_drain_task(self):
+        server = self.stdio_server(session=SimpleNamespace(workdir=None))
+        proc = _LoopbackProcess()
+        pipe = _BlockedStderr()
+        proc.stderr = pipe
+        server.proc = proc
+        drain = asyncio.create_task(server._drain_stderr())
+        server._stderr_task = drain
+        await pipe.reading.wait()
+        try:
+            await server.close()
+            cancelled = drain.cancelled()
+        finally:
+            if not drain.done():
+                drain.cancel()
+                await asyncio.gather(drain, return_exceptions=True)
+        self.assertTrue(cancelled)
+        self.assertIsNone(server._stderr_task)
 
     async def test_close_marks_the_server_closed_and_is_idempotent(self):
         server = self.stdio_server(session=SimpleNamespace(workdir=None))
