@@ -585,14 +585,32 @@ def eng_shoring_rankine(args):
 def eng_mep_hydraulics_cooling(args):
   mode = str(args["mode"]).lower()
   if mode == "cooling":
-    m_dot = _nonneg(args["mass_flow_kg_s"], "mass_flow_kg_s")
     cp = _pos(args.get("cp_kJ_kgK", 1.005), "cp_kJ_kgK")
     dt = _nonneg(args["delta_T_K"], "delta_T_K")
     rho = _pos(args.get("density_kg_m3", 1.2), "density_kg_m3")
-    q_kw = m_dot * cp * dt
+    if args.get("mass_flow_kg_s") is None and args.get("sensible_cooling_kW") is None:
+      raise ValueError(
+          "mode=cooling needs mass_flow_kg_s, or sensible_cooling_kW plus "
+          "delta_T_K > 0 to solve for mass_flow_kg_s"
+      )
+    if args.get("mass_flow_kg_s") is not None:
+      m_dot = _nonneg(args["mass_flow_kg_s"], "mass_flow_kg_s")
+      q_kw = m_dot * cp * dt
+    else:
+      # Reverse direction: the task states the sensible load and the temperature
+      # difference and asks for the flow. Solving Q = m_dot * cp * dT for the
+      # mass flow here keeps that algebra inside the verified calculator instead
+      # of a hand-rolled division in bash (same call, no extra round trip).
+      q_kw = _nonneg(args["sensible_cooling_kW"], "sensible_cooling_kW")
+      if dt <= 0.0:
+        raise ValueError(
+            "delta_T_K must be > 0 when solving sensible_cooling_kW for mass_flow_kg_s"
+        )
+      m_dot = q_kw / (cp * dt)
     vol_m3s = m_dot / rho
     return {
         "mode": "cooling",
+        "mass_flow_kg_s": m_dot,
         "sensible_cooling_kW": q_kw,
         "sensible_cooling_TR": q_kw / 3.5168528420667,
         "volumetric_flow_m3_s": vol_m3s,
@@ -971,8 +989,9 @@ TOOL_DEFS = [
         "name": "eng_mep_hydraulics_cooling",
         "description": (
             "Unified MEP / fire calculator: pass mode plus ONLY that mode's args (one call, no guessing). "
-            "mode=cooling needs mass_flow_kg_s, delta_T_K (optional cp_kJ_kgK, density_kg_m3) -> "
-            "sensible_cooling_kW, TR, volumetric flow in m3_s / L_s / cfm / gpm. "
+            "mode=cooling takes mass_flow_kg_s and delta_T_K, OR sensible_cooling_kW and "
+            "delta_T_K to solve for the mass flow (optional cp_kJ_kgK, density_kg_m3) -> "
+            "mass_flow_kg_s, sensible_cooling_kW, TR, volumetric flow in m3_s / L_s / cfm / gpm. "
             "mode=pipe needs diameter_m, length_m, velocity_m_s (optional density_kg_m3, viscosity_Pa_s, "
             "roughness_m) -> Reynolds, regime, Darcy f (Haaland), head_loss_m, pressure_drop_kPa. "
             "mode=fire_astm_e119 needs time_hours OR time_minutes (optional t0_C) -> temp_C, temp_F."
@@ -986,6 +1005,7 @@ TOOL_DEFS = [
                     "description": "Which sub-calculation to run; selects the required args below.",
                 },
                 "mass_flow_kg_s": {"type": "number", "description": "cooling: air/fluid mass flow rate."},
+                "sensible_cooling_kW": {"type": "number", "description": "cooling: given sensible load, solves mass_flow_kg_s = load / (cp * delta_T_K)."},
                 "delta_T_K": {"type": "number", "description": "cooling: temperature rise/drop."},
                 "cp_kJ_kgK": {"type": "number", "description": "cooling: specific heat, default 1.005 (air)."},
                 "density_kg_m3": {"type": "number", "description": "cooling/pipe: fluid density."},
