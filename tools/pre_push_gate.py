@@ -57,8 +57,7 @@ def classify_tier(paths: list[str]) -> tuple[int, list[str]]:
       max_tier = 3
       reasons.append(f"Tier3:{p}")
     elif not any(p == pref or p.startswith(pref) for pref in TIER1_PREFIXES):
-      if max_tier < 2:
-        max_tier = 2
+      max_tier = max(max_tier, 2)  # Tier-2 floor; identical to `if max_tier < 2: max_tier = 2`.
       reasons.append(f"Tier2:{p}")
   return max_tier, reasons
 
