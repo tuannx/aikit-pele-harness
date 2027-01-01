@@ -296,6 +296,39 @@ class LoopMergeTests(unittest.TestCase):
     self.assertFalse(keep)
     self.assertIn("source text", why)
 
+  def _main_with_scores(self, scores, *argv):
+    """Runs main() without a cache. `scores` maps a target to (baseline status, bps). Returns (code, output, measured)."""
+    seen = []
+
+    def measure(_repo, _live, _model, _tasks, pit_target, **_kwargs):
+      seen.append(pit_target)
+      status, bps = scores.get(pit_target, ("PASS", 10000))
+      return {"gate_ok": True, "py_pit_target": pit_target, "py_pit_bps": bps, "py_pit_baseline": status,
+              "py_pit_source_readers": ["tests/test_x.py:7"], "py_pit_survived": 1, "py_pit_flaky": 0}
+    out = io.StringIO()
+    with mock.patch.object(loop, "measure_worktree", measure), mock.patch.object(loop, "_load_pit_cache", dict), \
+        mock.patch.object(loop, "_save_pit_cache"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+      code = loop.main(["--dry-run", "--ledger", str(self.root / "runs" / "l.jsonl"), *argv])
+    return code, out.getvalue(), seen
+
+  def test_a_baseline_without_a_score_is_never_improved_on(self):
+    first, second, third = loop.AUTO_PIT_CASCADE[:3]
+    for status, why in (("TESTS_READ_SOURCE_TEXT", "tests/test_x.py:7"), ("BASELINE_FLAKY", "fail or time out")):
+      with self.subTest(status=status):
+        code, out, _ = self._main_with_scores({second: (status, 0)}, "--pit-target", second)
+        self.assertEqual(code, 1)
+        self.assertIn("STOPPED before any round", out)
+        self.assertIn(why, out)
+        # With several targets, the others still get their turn.
+        code, out, seen = self._main_with_scores({first: (status, 0), second: (status, 0), third: ("PASS", 4000)})
+        self.assertEqual((code, seen), (0, [first, second, third]))
+        self.assertIn(f"skipping {second}", out)
+        self.assertIn('"py_pit_baseline": "PASS"', out)
+        keep, reason = loop.score_candidate({"py_pit_bps": 0}, {
+            "gate_ok": True, "py_pit_bps": 1, "py_pit_baseline": status, "py_pit_source_readers": ["tests/test_x.py:7"]})
+        self.assertFalse(keep)
+        self.assertIn(why, reason)
+
   def test_files_of_the_surrounding_checkout_are_never_taken(self):
     (self.root / "private.txt").write_text("not for the public\n")
     self.agent_also = lambda wt: (wt / ".git").rename(wt / "moved")

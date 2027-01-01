@@ -189,7 +189,7 @@ class ProcTreeTests(unittest.TestCase):
     (repo / "m.py").write_text("def f(a, b):\n  return a + b - a * b + a - b * a + b\n", encoding="utf-8")
     calls = []
 
-    def fake(_cwd, _cmd, _timeout):
+    def fake(_cwd, _cmd, _timeout, _env=None):
       calls.append(1)
       if len(calls) == 2:
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)

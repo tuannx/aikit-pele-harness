@@ -2,10 +2,12 @@
 # Copyright (c) 2026 AI Kit LLC
 """Unit tests for tools/py_pit.py AST mutation engine and K-run stability classifier."""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -626,16 +628,49 @@ class PyPitTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as d:
       repo = Path(d)
       (repo / "calc.py").write_text('def f(x):\n  return {"a": x + 1}["a"]  # note\n', encoding="utf-8")
-      head = "import unittest, calc\nclass T(unittest.TestCase):\n  def test_f(self):\n"
+      head = "import ast, inspect, pathlib, subprocess, sys, traceback, unittest, calc\nclass T(unittest.TestCase):\n  def test_f(self):\n"
+      child = "import calc; print(calc.f(1))"
+      reads = "TESTS_READ_SOURCE_TEXT"
       for body, status, score in (
-          ("    self.assertIn('{\"a\": x + 1}', open('calc.py').read())\n", "TESTS_READ_SOURCE_TEXT", 0),
+          ("    self.assertIn('{\"a\": x + 1}', open('calc.py').read())\n", reads, 0),
+          # The text below is the same after reformatting, so only the read itself gives it away.
+          ("    self.assertIn('x + 1', open('calc.py').read())\n", reads, 0),
+          ("    p = pathlib.Path(calc.__file__)\n    self.assertIn(b'x + 1', p.read_bytes())\n", reads, 0),
+          ("    self.assertIn('Add()', ast.dump(ast.parse(open('calc.py').read())))\n", reads, 0),
+          ("    self.assertIn('x + 1', inspect.getsource(calc.f))\n", reads, 0),
+          ("    self.assertIn('x + 1', calc.__loader__.get_source('calc'))\n", reads, 0),
+          ("    subprocess.run([sys.executable, '-c', \"assert 'x + 1' in open('calc.py').read()\"], check=True)\n", reads, 0),
+          # Fine: the tests use the code, in this process or another one, or show an error in it.
           ("    self.assertEqual(calc.f(1), 2)\n", "PASS", 10000),
+          (f"    self.assertEqual(subprocess.check_output([sys.executable, '-c', {child!r}]).split(), [b'2'])\n", "PASS", 10000),
+          ("    subprocess.run([sys.executable, 'calc.py'], check=True)\n    self.assertEqual(calc.f(1), 2)\n", "PASS", 10000),
+          ("    try:\n      calc.f('')\n    except TypeError:\n      traceback.format_exc()\n    self.assertEqual(calc.f(1), 2)\n", "PASS", 10000),
           ("    self.assertEqual(calc.f(1), 3)\n", "BASELINE_FLAKY", 0),
       ):
-        with self.subTest(status=status):
+        with self.subTest(body=body):
           (repo / "test_calc.py").write_text(head + body, encoding="utf-8")
           rep = py_pit.run_mutation_suite(repo, "calc.py", f"{sys.executable} -m unittest test_calc.py")
           self.assertEqual((rep["baseline_status"], rep["score_bps"]), (status, score))
+          if status == reads:
+            self.assertRegex(rep["source_readers"][0], r"^(test_calc\.py|<string>):\d+$")
+
+  def test_source_guard_keeps_the_computers_own_sitecustomize(self):
+    with tempfile.TemporaryDirectory() as d:
+      Path(d, "sitecustomize.py").write_text("import sys\nsys.own = True\n", encoding="utf-8")
+      code = "import sys; print(getattr(sys, 'own', False), any('pit_guard' in p for p in sys.path))"
+      for path, expected in ((str(py_pit.GUARD_DIR), "False False"), (f"{py_pit.GUARD_DIR}{os.pathsep}{d}", "True False")):
+        proc = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": path},
+                              capture_output=True, text=True, check=True)
+        self.assertEqual((proc.stdout.strip(), proc.stderr), (expected, ""))
+
+  def test_baseline_failure_is_source_text_only_if_the_original_passes_again(self):
+    for last, status in (("SURVIVED", "TESTS_READ_SOURCE_TEXT"), ("KILLED", "BASELINE_FLAKY")):
+      with tempfile.TemporaryDirectory() as d, \
+          mock.patch.object(py_pit, "_run_test_cmd", side_effect=["SURVIVED", "KILLED", last]):
+        repo = Path(d) / "repo"
+        repo.mkdir()
+        (repo / "m.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(py_pit._check_baseline(repo, "m.py", "x = 1  # a\n", "t", 1, 1)[0], status)
 
   def test_pit_triage_enclosing_func_lineless_node_falls_back_to_line_zero(self):
     import ast

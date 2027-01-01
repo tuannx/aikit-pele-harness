@@ -27,6 +27,7 @@ Available both globally (`~/.gemini/config/skills/`) and natively inside `alien-
    `pele_calc_mcp` & `alien-sci` usage, OOXML/JSON numeric integrity.
 2. `pit-mutation-testing` — `alien-pit >= 9000 bps`, `tools/py_pit.py`, `pit-flaky-mcp` K-run
    stability classification (`KILLED_CONFIRMED / SURVIVED_CONFIRMED / FLAKY_SUSPECT / BASELINE_FLAKY`).
+   Tests that read the source of their target get no score (`TESTS_READ_SOURCE_TEXT`).
 3. `structural-geotech-engineering` — Beams, buckling, ASCE 7 seismic/wind diaphragms, chords,
    Terzaghi/Vesic/Meyerhof bearing capacity, elastic & 1D NC/OC settlement, Rankine shoring.
 4. `mep-fire-site-engineering` — Data hall cooling loads, pipe Darcy-Weisbach hydraulics,

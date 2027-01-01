@@ -94,9 +94,9 @@ PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
 
 
 def _pit_fingerprint(repo_dir: Path, target_rel: str) -> str:
-  """Content-addressed SHA-256 over target module, its PIT test files, and py_pit.py."""
+  """Content-addressed SHA-256 over target module, its PIT test files, and the scorer."""
   h = hashlib.sha256()
-  rels = [target_rel, "tools/py_pit.py", *(PIT_TARGETS.get(target_rel, "").split())]
+  rels = [target_rel, "tools/py_pit.py", "tools/pit_guard/sitecustomize.py", *(PIT_TARGETS.get(target_rel, "").split())]
   for rel in rels:
     p = repo_dir / rel
     h.update(rel.encode("utf-8"))
@@ -423,6 +423,18 @@ def _auto_merge_and_clean(branch: str, wt_dir: Path, auto_push_remote: str) -> t
   return True, pushed, note
 
 
+def _has_score(measured: dict) -> bool:
+  """False if py_pit could not judge the tests. The 0 bps it reports then is not a score to improve on."""
+  return measured.get("py_pit_baseline", "PASS") == "PASS"
+
+
+def _no_score_reason(measured: dict) -> str:
+  if measured["py_pit_baseline"] != "TESTS_READ_SOURCE_TEXT":
+    return "no py_pit score: the tests fail or time out on unchanged code"
+  readers = ", ".join(measured.get("py_pit_source_readers") or []) or "a test fails when only the formatting changes"
+  return f"no py_pit score: tests look at the source text of the target instead of its behaviour ({readers})"
+
+
 def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
   """Deterministic keep/discard comparator (zero LLM judge).
 
@@ -438,8 +450,8 @@ def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
     return False, f"verifier taint: {candidate['taints']}"
   if candidate.get("alien_pit_status") == "FAIL":
     return False, "alien-pit < 9000 bps"
-  if candidate.get("py_pit_baseline") == "TESTS_READ_SOURCE_TEXT":
-    return False, "tests compare the source text of the target instead of its behaviour"
+  if not _has_score(candidate):
+    return False, _no_score_reason(candidate)
   if candidate.get("py_pit_flaky", 0) > 0:
     return False, "py_pit detected FLAKY_SUSPECT"
 
@@ -499,7 +511,7 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       f"`.venv/bin/python -m unittest {pit_tests} && .venv/bin/ruff check {pit_target} {pit_tests}`.\n"
       "3. NEVER edit taskbridge.py, published competition results/, or these protected files (the round is rejected): "
       f"{', '.join(auto_improve.PROTECTED_DIRS + auto_improve.PROTECTED_FILES + auto_improve.PROTECTED_NAMES)}.\n"
-      "4. Tests must check behaviour. NEVER compare source text (read_text of a .py file, inspect.getsource): "
+      "4. Tests must check behaviour. NEVER read the source file of the module under test (open, read_text, inspect.getsource): "
       "the round is rejected. If no test can tell a mutant from the original, leave it alive.\n"
       "5. Do NOT emit a planning-only message; immediately invoke tools (`read`, `edit`, `bash`) "
       "until you have modified at least one file with `edit` and confirmed tests + ruff pass."
@@ -577,6 +589,7 @@ def measure_worktree(
       "py_pit_target": target_rel,
       "py_pit_bps": pyp["score_bps"],
       "py_pit_baseline": pyp["baseline_status"],
+      "py_pit_source_readers": pyp.get("source_readers") or [],
       "py_pit_killed": pyp["killed"],
       "py_pit_survived": pyp["survived"],
       "py_pit_flaky": pyp["flaky"],
@@ -584,7 +597,7 @@ def measure_worktree(
       "alien_pit_status": "PASS",
       "alien_pit_bps": 10000,
   }
-  if live_bench and os.environ.get("DEEPSEEK_API_KEY"):
+  if live_bench and _has_score(out) and os.environ.get("DEEPSEEK_API_KEY"):
     out["live_pele"] = run_live_pele_mini_bench(repo_dir, model, tasks)
   return out
 
@@ -659,13 +672,15 @@ def main(argv=None):
         pit_cache[pit_target] = first_fp
         _save_pit_cache(pit_cache)
       for next_target, next_fp in uncached[1:]:
-        if baseline["py_pit_bps"] < 10000:
+        if not _has_score(baseline):
+          print(f"[pele-loop] WARNING: skipping {pit_target}, {_no_score_reason(baseline)}", file=sys.stderr, flush=True)
+        elif baseline["py_pit_bps"] < 10000:
           break
-        print(f"[pele-loop] {pit_target} saturated at 10000 bps (cached) -> auto-switching py_pit target to {next_target}", flush=True)
+        else:
+          print(f"[pele-loop] {pit_target} saturated at 10000 bps (cached) -> auto-switching py_pit target to {next_target}", flush=True)
         pit_target = next_target
         nxt = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target, skip_gate=True)
-        for k in ("py_pit_target", "py_pit_bps", "py_pit_killed", "py_pit_survived", "py_pit_flaky", "py_pit_survivors"):
-          baseline[k] = nxt[k]
+        baseline.update({k: v for k, v in nxt.items() if k.startswith("py_pit_")})
         if baseline["py_pit_bps"] >= 10000 and baseline.get("py_pit_flaky", 0) == 0:
           pit_cache[pit_target] = next_fp
           _save_pit_cache(pit_cache)
@@ -693,6 +708,9 @@ def main(argv=None):
     }) + "\n")
   if not baseline["gate_ok"]:
     print("[pele-loop] ERROR: baseline pre_push_gate failed; refusing to evolve from red baseline", file=sys.stderr)
+    return 1
+  if not _has_score(baseline):  # any change would look like an improvement on 0 bps
+    print(f"[pele-loop] STOPPED before any round: {pit_target}: {_no_score_reason(baseline)}", file=sys.stderr)
     return 1
   if not args.live_bench and baseline["py_pit_bps"] >= 10000:
     print(f"[pele-loop] ALL PIT targets saturated at 10000 bps (last={pit_target}); skipping offline rounds to save tokens")
