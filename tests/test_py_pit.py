@@ -96,6 +96,34 @@ class PyPitTests(unittest.TestCase):
         "cmd": "/aikit-pele-harness/.venv/bin/python -m unittest tests/test_auto_improve_and_gates.py",
     }))
 
+  def test_vitals_monitor_parse_etime_edge_table(self):
+    import vitals_monitor  # noqa: E402
+    f = vitals_monitor.parse_etime_seconds
+    # Compact edge table pinning every branch of parse_etime_seconds:
+    # - blank/None -> 0 (not 1),
+    # - unparseable day prefix ('X-') falls back to days=0 (not 1),
+    # - unparseable minute/second segment ('aa:bb') -> 0 (not 1),
+    # - single-field 'ss' -> days*86400 + ss with Add (not Sub),
+    # - 'mm:ss' with nonzero days uses true Multiply (not Divide) on BOTH
+    #   days*86400 and mm*60,
+    # - 'hh:mm:ss' with a 1-slot guard stays an == comparison (not !=).
+    table = [
+        ("", 0),
+        ("   ", 0),
+        (None, 0),
+        ("X-00:00:10", 10),
+        ("aa:bb", 0),
+        ("45", 45),
+        ("2-30", 172830),
+        ("1-05:30", 86730),
+        ("2-00:30", 172830),
+        ("1-02:03:04", 93784),
+        ("00:00", 0),
+    ]
+    for raw, expected in table:
+      self.assertEqual(f(raw), expected, raw)
+      self.assertIs(type(f(raw)), int, raw)
+
   def test_pele_deliverables_pit_triage_and_paired_summary(self):
     import zipfile
     import pele_deliverables  # noqa: E402
