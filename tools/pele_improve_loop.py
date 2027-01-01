@@ -175,7 +175,8 @@ def run_independent_review(
       "1. Correctness, edge cases, and no weakened/tautological assertions or test cheating.\n"
       "2. Zero secrets, zero competition data, zero edits to taskbridge.py, decision-record.json, "
       "or verified README competition tables.\n"
-      "3. Clean, minimal, maintainable diff.\n\n"
+      "3. Clean, minimal, maintainable diff.\n"
+      "4. Tests check behaviour. Reject any test that only compares source text or that would pass with broken code.\n\n"
       f"```diff\n{diff_patch}\n```\n\n"
       "Respond ONLY with a single JSON object (no extra prose):\n"
       '{"verdict": "APPROVE" or "REQUEST_CHANGES", "summary": "<1 sentence>", "blocking_issues": []}'
@@ -437,6 +438,8 @@ def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
     return False, f"verifier taint: {candidate['taints']}"
   if candidate.get("alien_pit_status") == "FAIL":
     return False, "alien-pit < 9000 bps"
+  if candidate.get("py_pit_baseline") == "TESTS_READ_SOURCE_TEXT":
+    return False, "tests compare the source text of the target instead of its behaviour"
   if candidate.get("py_pit_flaky", 0) > 0:
     return False, "py_pit detected FLAKY_SUSPECT"
 
@@ -496,7 +499,9 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       f"`.venv/bin/python -m unittest {pit_tests} && .venv/bin/ruff check {pit_target} {pit_tests}`.\n"
       "3. NEVER edit taskbridge.py, published competition results/, or these protected files (the round is rejected): "
       f"{', '.join(auto_improve.PROTECTED_DIRS + auto_improve.PROTECTED_FILES + auto_improve.PROTECTED_NAMES)}.\n"
-      "4. Do NOT emit a planning-only message; immediately invoke tools (`read`, `edit`, `bash`) "
+      "4. Tests must check behaviour. NEVER compare source text (read_text of a .py file, inspect.getsource): "
+      "the round is rejected. If no test can tell a mutant from the original, leave it alive.\n"
+      "5. Do NOT emit a planning-only message; immediately invoke tools (`read`, `edit`, `bash`) "
       "until you have modified at least one file with `edit` and confirmed tests + ruff pass."
   )
 
@@ -571,6 +576,7 @@ def measure_worktree(
       "gate_ok": gate_rc == 0,
       "py_pit_target": target_rel,
       "py_pit_bps": pyp["score_bps"],
+      "py_pit_baseline": pyp["baseline_status"],
       "py_pit_killed": pyp["killed"],
       "py_pit_survived": pyp["survived"],
       "py_pit_flaky": pyp["flaky"],

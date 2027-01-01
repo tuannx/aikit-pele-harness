@@ -279,6 +279,23 @@ class LoopMergeTests(unittest.TestCase):
         self.assertEqual(check([name]), [f"taint: edited protected file {name}"])
     self.assertEqual(check(["verify.py", "tools/pre_push_gate.py", "tests/test_x.py"]), [])
 
+  def test_tests_of_source_text_are_rejected(self):
+    check = loop.auto_improve.check_verifier_taint
+    for line, bad in {
+        'src = Path(py_pit.__file__).read_text(encoding="utf-8")': True,
+        'src = Path(os.path.join(ROOT, "serve.py")).read_text()': True,
+        "src = inspect.getsource(mod.f)": True,
+        'self.assertEqual((tmp / "out.txt").read_text(), "x")': False,
+        'sys.path.insert(0, os.path.dirname(__file__))': False,
+    }.items():
+      with self.subTest(line=line):
+        self.assertEqual(bool(check(["tests/test_x.py"], "+    " + line + "\n")), bad)
+        self.assertEqual(check(["tests/test_x.py"], "-    " + line + "\n"), [])
+    base = {"gate_ok": True, "py_pit_bps": 0}
+    keep, why = loop.score_candidate(base, {**base, "py_pit_bps": 1, "py_pit_baseline": "TESTS_READ_SOURCE_TEXT"})
+    self.assertFalse(keep)
+    self.assertIn("source text", why)
+
   def test_files_of_the_surrounding_checkout_are_never_taken(self):
     (self.root / "private.txt").write_text("not for the public\n")
     self.agent_also = lambda wt: (wt / ".git").rename(wt / "moved")

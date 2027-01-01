@@ -595,10 +595,20 @@ class PyPitTests(unittest.TestCase):
         [("binop", "Add->Sub"), ("int_const", "1->0")],
     )
 
-  def test_visit_defaults_for_lineless_ast_nodes(self):
-    src = Path(py_pit.__file__).read_text(encoding="utf-8")
-    self.assertIn('line = getattr(node, "lineno", 0)', src)
-    self.assertIn('col = getattr(node, "col_offset", 0)', src)
+  def test_tests_that_read_source_text_get_no_score(self):
+    with tempfile.TemporaryDirectory() as d:
+      repo = Path(d)
+      (repo / "calc.py").write_text('def f(x):\n  return {"a": x + 1}["a"]  # note\n', encoding="utf-8")
+      head = "import unittest, calc\nclass T(unittest.TestCase):\n  def test_f(self):\n"
+      for body, status, score in (
+          ("    self.assertIn('{\"a\": x + 1}', open('calc.py').read())\n", "TESTS_READ_SOURCE_TEXT", 0),
+          ("    self.assertEqual(calc.f(1), 2)\n", "PASS", 10000),
+          ("    self.assertEqual(calc.f(1), 3)\n", "BASELINE_FLAKY", 0),
+      ):
+        with self.subTest(status=status):
+          (repo / "test_calc.py").write_text(head + body, encoding="utf-8")
+          rep = py_pit.run_mutation_suite(repo, "calc.py", f"{sys.executable} -m unittest test_calc.py")
+          self.assertEqual((rep["baseline_status"], rep["score_bps"]), (status, score))
 
   def test_pit_triage_enclosing_func_lineless_node_falls_back_to_line_zero(self):
     import ast
