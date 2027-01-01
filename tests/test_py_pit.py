@@ -1750,5 +1750,78 @@ class PyPitReportFormatAndLinesFilterTests(unittest.TestCase):
         self.assertEqual(rep["score_bps"], 10000, (jobs, rep))
 
 
+class PyPitSiteFilterAndDeadlineTests(unittest.TestCase):
+  """Kills the surviving `only=` filter, deadline guard and `unchecked` mutants of
+  `run_mutation_suite` (L260 `... in only`, L295 `stop.is_set() or (deadline ...)`,
+  L349 `m.mutant_id not in done`) using observable report fields only."""
+
+  _MODULE = (
+      "def f(x):\n"
+      "  return x + 1\n"
+      "\n"
+      "def g(y):\n"
+      "  return y * 2\n"
+      "\n"
+      "def h(z):\n"
+      "  return z - 3\n"
+  )
+
+  def _repo(self, tmp):
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    (repo / "calc.py").write_text(self._MODULE, encoding="utf-8")
+    return repo
+
+  @staticmethod
+  def _keys():
+    """Site keys (line, col, kind, description) of every mutable site in the fixture."""
+    sites = py_pit._collect_mutant_sites(PyPitSiteFilterAndDeadlineTests._MODULE)
+    return [(m.line, m.col, m.kind, m.description) for m in sites]
+
+  def test_only_filter_keeps_exactly_the_selected_site(self):
+    keys = self._keys()
+    self.assertGreaterEqual(len(keys), 3, "fixture must expose several distinct sites")
+    self.assertEqual(len(set(keys)), len(keys), "fixture site keys must be unique")
+    chosen = {keys[0]}
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._repo(d)
+      rep = py_pit.run_mutation_suite(
+          repo, "calc.py", f"{sys.executable} -c pass", jobs=1, k_runs=1, only=chosen)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      # `in only` keeps exactly the selected site; `not in only` would keep the other N-1.
+      self.assertEqual(rep["total"], len(chosen), rep)
+      self.assertEqual([py_pit.site_key(r) for r in rep["mutants"]], [keys[0]], rep)
+      # Filtered-out sites are dropped before scoring, so nothing is left unchecked.
+      self.assertEqual(rep["unchecked"], [], rep)
+      self.assertEqual((rep["killed"], rep["survived"], rep["flaky"]), (0, 1, 0), rep)
+      self.assertEqual((rep["score_bps"], rep["verdict"]), (0, "pass"), rep)
+
+  def test_deadline_guard_skips_remaining_mutants_and_lists_them_unchecked(self):
+    import time
+    keys = self._keys()
+    self.assertGreaterEqual(len(keys), 2, "fixture must expose several distinct sites")
+    # (case name, deadline offset in seconds, expected total, expected unchecked site keys)
+    cases = [
+        ("expired_deadline_skips_every_mutant", -60.0, 0, keys),
+        ("future_deadline_evaluates_every_mutant", 600.0, len(keys), []),
+    ]
+    for name, offset, exp_total, exp_unchecked in cases:
+      with tempfile.TemporaryDirectory() as d:
+        repo = self._repo(d)
+        rep = py_pit.run_mutation_suite(
+            repo, "calc.py", f"{sys.executable} -c pass",
+            jobs=1, k_runs=1, deadline=time.monotonic() + offset)
+        self.assertEqual(rep["baseline_status"], "PASS", name)
+        # An already-past deadline stops before every mutant; a future one starts them all.
+        self.assertEqual(rep["total"], exp_total, (name, rep))
+        self.assertEqual(len(rep["mutants"]), exp_total, name)
+        # `unchecked` is exactly the set of mutants that never started, never the finished ones.
+        self.assertEqual([py_pit.site_key(u) for u in rep["unchecked"]], exp_unchecked, name)
+        self.assertEqual(
+            [u["kind"] for u in rep["unchecked"]], [k[2] for k in exp_unchecked], name)
+        self.assertEqual(rep["score_bps"], 10000 if exp_total == 0 else 0, name)
+        self.assertEqual(rep["verdict"], "pass", name)
+
+
 if __name__ == "__main__":
   unittest.main()
