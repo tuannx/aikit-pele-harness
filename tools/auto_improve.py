@@ -121,6 +121,8 @@ def check_verifier_taint(changed_paths: list[str], diff_text: str = "") -> list[
   if diff_text:
     if re.search(r"^\+.*@unittest\.skip", diff_text, re.M):
       taints.append("taint: added @unittest.skip in candidate diff")
+    if re.search(r"^\+.*(\binspect\.getsource|\b(__file__|(ROOT|REPO)\b.*\.py)\b.*\.read_(text|bytes)\()", diff_text, re.M):
+      taints.append("taint: added a check of source text instead of behaviour")
     if re.search(r"^\+.*PIT_MIN_SCORE\s*\??=\s*[0-8]\d{3}\b", diff_text, re.M):
       taints.append("taint: lowered PIT_MIN_SCORE below 9000 bps")
   return taints

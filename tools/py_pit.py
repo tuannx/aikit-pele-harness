@@ -96,8 +96,8 @@ def _collect_mutant_sites(source: str, max_mutants: int = 0, lines_filter=None):
         _visit(value, path + [(field, None)])
 
   def _visit(node, path):
-    line = getattr(node, "lineno", 0)
-    col = getattr(node, "col_offset", 0)
+    line = getattr(node, "lineno", None)  # every node that can be mutated has a position
+    col = getattr(node, "col_offset", None)
     allow = lines_filter is None or line in lines_filter
     if allow:
       if isinstance(node, ast.BinOp) and type(node.op) in BINOP_MUTATIONS:
@@ -222,13 +222,20 @@ def run_mutation_suite(
     _copy_repo_for_worker(repo_root, base_dir)
     for _ in range(max(1, k_runs)):
       baseline_runs.append(_run_test_cmd(base_dir, test_cmd, timeout_sec))
+    baseline_status = "PASS" if all(s == "SURVIVED" for s in baseline_runs) else "BASELINE_FLAKY"
+    if baseline_status == "PASS":
+      # Mutants are written by ast.unparse, which changes quotes and drops comments. A test that
+      # compares the source text would fail for every mutant, and so count all of them as killed.
+      (base_dir / target_rel).write_text(ast.unparse(ast.parse(source)) + "\n", encoding="utf-8")
+      baseline_runs.append(_run_test_cmd(base_dir, test_cmd, timeout_sec))
+      if baseline_runs[-1] != "SURVIVED":
+        baseline_status = "TESTS_READ_SOURCE_TEXT" if baseline_runs[-1] == "KILLED" else "BASELINE_FLAKY"
 
-  baseline_ok = all(s == "SURVIVED" for s in baseline_runs)
-  if not baseline_ok:
+  if baseline_status != "PASS":
     return {
         "target": target_rel,
         "verdict": "block",
-        "baseline_status": "BASELINE_FLAKY",
+        "baseline_status": baseline_status,
         "baseline_runs": baseline_runs,
         "total": len(mutants),
         "killed": 0,
@@ -374,7 +381,7 @@ def main(argv=None):
     p.write_text(format_markdown(report), encoding="utf-8")
 
   print(
-      f"[py_pit] target={report['target']} verdict={report['verdict']} "
+      f"[py_pit] target={report['target']} verdict={report['verdict']} baseline={report['baseline_status']} "
       f"score={report['score_bps']}bps ({report.get('score_pct', 0.0):.2f}%) "
       f"total={report['total']} killed={report['killed']} timeout={report['timeout']} "
       f"survived={report['survived']} flaky={report['flaky']} elapsed={report['elapsed_s']}s"
