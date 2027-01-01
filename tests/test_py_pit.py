@@ -1501,5 +1501,81 @@ class PyPitRunSuiteBehaviourTests(unittest.TestCase):
       self.assertEqual((rep["survivors"], rep["flaky_mutants"], rep["verdict"]), ([], [], "pass"))
 
 
+class PyPitReportFormatAndLinesFilterTests(unittest.TestCase):
+  """Table-driven behaviour tests for format_markdown defaults/survivors and _parse_lines."""
+
+  _BASE_REPORT = {
+      "target": "pkg/mod.py",
+      "verdict": "warn",
+      "baseline_status": "PASS",
+      "score_bps": 5000,
+      "total": 4,
+      "killed": 2,
+      "timeout": 0,
+      "survived": 2,
+      "flaky": 0,
+      "elapsed_s": 1.25,
+  }
+
+  def test_format_markdown_k_runs_default_and_survivor_table(self):
+    survivor = {"line": 7, "col": 9, "kind": "int_const", "description": "1 -> 0"}
+    table = [
+        ("missing_k_runs_renders_one", {}, ["K=1"], ["K=0", "## Survivors"]),
+        ("explicit_k_runs_is_rendered", {"k_runs": 3}, ["K=3"], ["K=1", "## Survivors"]),
+        ("empty_survivor_list_omits_section", {"survivors": []}, ["K=1"], ["## Survivors"]),
+        (
+            "survivor_entry_renders_line_kind_description",
+            {"survivors": [survivor]},
+            ["## Survivors (top 20)", "- L7:9 `int_const` `1 -> 0`"],
+            [],
+        ),
+        (
+            "survivor_section_capped_at_twenty",
+            {"survivors": [dict(survivor, line=i) for i in range(25)]},
+            ["- L0:9 `int_const` `1 -> 0`", "- L19:9 `int_const` `1 -> 0`"],
+            ["- L20:9 `int_const` `1 -> 0`"],
+        ),
+    ]
+    for name, extra, must_have, must_not in table:
+      md = py_pit.format_markdown(dict(self._BASE_REPORT, **extra))
+      for needle in must_have:
+        self.assertIn(needle, md, f"{name}: missing {needle!r} in:\n{md}")
+      for needle in must_not:
+        self.assertNotIn(needle, md, f"{name}: unexpected {needle!r} in:\n{md}")
+
+  def test_parse_lines_cli_filter_table(self):
+    table = [
+        ("empty_spec_is_none", "", None),
+        ("none_spec_is_none", None, None),
+        ("single_line", "12", {12}),
+        ("inclusive_range", "3-5", {3, 4, 5}),
+        ("list_with_blank_part_and_trailing_comma", "10, , 12,", {10, 12}),
+        ("whitespace_around_range_and_number", "  7 - 8 , 1 ", {7, 8, 1}),
+        ("duplicates_collapse_to_set", "4,4-5", {4, 5}),
+    ]
+    for name, spec, expected in table:
+      self.assertEqual(py_pit._parse_lines(spec), expected, name)
+
+  def test_jobs_zero_uses_a_one_worker_pool(self):
+    import concurrent.futures
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+      repo = Path(d) / "repo"
+      repo.mkdir()
+      (repo / "calc.py").write_text("def f(x):\n  return x + 1\n", encoding="utf-8")
+      real = concurrent.futures.ThreadPoolExecutor
+      seen = []
+
+      def spy(*a, **kw):
+        seen.append(kw.get("max_workers", a[0] if a else None))
+        return real(*a, **kw)
+
+      with mock.patch.object(py_pit.concurrent.futures, "ThreadPoolExecutor", spy):
+        rep = py_pit.run_mutation_suite(
+            repo, "calc.py", f"{sys.executable} -c pass", jobs=0, k_runs=1, max_mutants=1)
+      self.assertEqual(seen, [1])
+      self.assertEqual((rep["baseline_status"], rep["total"], rep["survived"]), ("PASS", 1, 1))
+
+
 if __name__ == "__main__":
   unittest.main()
