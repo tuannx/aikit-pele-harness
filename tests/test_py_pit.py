@@ -699,6 +699,60 @@ class PyPitTests(unittest.TestCase):
       self.assertIs(d["cost_le_baseline"], want_costle, name)
       self.assertIs(d["calls_le_baseline"], want_callsle, name)
 
+  def test_run_paired_bench_write_report_and_main_default_out(self):
+    # Kills the final survivors in tools/run_paired_bench.py:
+    #   169 int_const 0->1      missing "rc" defaults to 0 (clean); rc==1 is an error
+    #   196 compare In->NotIn   known tasks sort by suite order, unknowns sort last
+    #   198 bool_const True->False  nested out dir reused without FileExistsError
+    #   199 binop Add->Sub       temp suffix is ".tmp"
+    #   200 binop Add->Sub       report text keeps its trailing newline
+    #   218 binop Div->Mult      default --out builds ROOT / "runs" / ... at parse time
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    # (a) absent "rc" key must count as rc=0 (not an error); rc==1 must count.
+    rep = run_paired_bench.summarize_paired(
+        [
+            {"arm": "b0", "task": "t1", "score": 1.0, "calls": 1, "cost_usd": 0.01},
+            {"arm": "b0", "task": "t2", "score": 1.0, "calls": 1, "cost_usd": 0.01, "rc": 1},
+            {"arm": "b0", "task": "t3", "score": 1.0, "calls": 1, "cost_usd": 0.01, "rc": 0},
+        ],
+        ("t1", "t2", "t3"),
+    )
+    self.assertEqual(rep["arms"]["b0"]["errors"], 1)
+
+    with tempfile.TemporaryDirectory() as td:
+      out = Path(td) / "nested" / "deep" / "rep.json"
+      rows = [
+          {"arm": "v1", "task": "zzz-unknown", "score": 0.5, "calls": 1, "cost_usd": 0.01, "rc": 0},
+          {"arm": "b0", "task": "t2", "score": 1.0, "calls": 2, "cost_usd": 0.02, "rc": 0},
+          {"arm": "b0", "task": "t1", "score": 0.0, "calls": 3, "cost_usd": 0.03, "rc": 0},
+      ]
+      rep = run_paired_bench._write_report(out, rows, ("t1", "t2"), model="m", provider="p")
+      raw = out.read_text(encoding="utf-8")
+      self.assertTrue(raw.endswith("\n"))
+      self.assertEqual(json.loads(raw), rep)
+      # Suite order (t1, t2) is kept and the unknown task is pushed to the end.
+      self.assertEqual([r["task"] for r in rep["rows"]], ["t1", "t2", "zzz-unknown"])
+      self.assertFalse((out.parent / (out.name + ".tmp")).exists())
+      # A second write into the same, already existing nested directory must succeed.
+      rep2 = run_paired_bench._write_report(out, rows, ("t1", "t2"), model="m", provider="p")
+      self.assertEqual(rep2["arms"]["b0"]["tasks"], 2)
+
+      fake_row = {
+          "arm": "b0", "task": "beam-mini", "score": 1.0, "calls": 2, "cache_pct": 50.0,
+          "cost_usd": 0.01, "failed": 0, "error": None, "rc": 0,
+      }
+      mock_out = Path(td) / "main_out" / "m.json"
+      with mock.patch.object(run_paired_bench, "_run_one", lambda *a, **k: dict(fake_row)):
+        rc = run_paired_bench.main([
+            "--suite", "quick", "--tasks", "beam-mini", "--arms", "b0",
+            "--model", "deepseek-flash", "--out", str(mock_out), "--jobs", "1",
+        ])
+      self.assertEqual(rc, 0)
+      self.assertEqual(json.loads(mock_out.read_text(encoding="utf-8"))["arms"]["b0"]["tasks"], 1)
+
 
 if __name__ == "__main__":
   unittest.main()
