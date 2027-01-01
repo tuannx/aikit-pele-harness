@@ -131,6 +131,60 @@ class PyPitTests(unittest.TestCase):
       self.assertEqual(blk["score_bps"], 0, blk)
       self.assertEqual(blk["mutants"], [], blk)
 
+  def test_main_requires_target_and_jobs_zero_clamps_to_one_worker(self):
+    """Killers for the surviving tools/py_pit.py mutants:
+    - main --target required=True (L377): omitting --target (or its value) must be
+      an argparse usage error (SystemExit 2) and must never reach run_mutation_suite;
+      passing --target must be accepted;
+    - run_mutation_suite worker_count max(1, ...) (L302): jobs <= 0 must clamp to one
+      worker, never zero workers (which would silently report 0 mutants / 10000 bps).
+    """
+    import io
+
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      # --- L377: --target is mandatory and argparse exits 2 before any run ---
+      with mock.patch.object(py_pit, "run_mutation_suite", side_effect=AssertionError("must not run")):
+        for argv in (
+            ["--repo", str(td_p), "--test-cmd", "true"],
+            ["--repo", str(td_p), "--test-cmd", "true", "--target"],
+        ):
+          err = io.StringIO()
+          with mock.patch("sys.stderr", err), self.assertRaises(SystemExit) as ctx:
+            py_pit.main(argv)
+          self.assertEqual(ctx.exception.code, 2, argv)
+          self.assertIn("--target", err.getvalue(), argv)
+      # positive control: --target accepted, min-score gate honoured
+      fake = {
+          "target": "calc.py", "verdict": "pass", "baseline_status": "PASS",
+          "score_bps": 10000, "score_pct": 100.0, "total": 1, "killed": 1,
+          "timeout": 0, "survived": 0, "flaky": 0, "elapsed_s": 0.0,
+      }
+      with mock.patch.object(py_pit, "run_mutation_suite", return_value=fake) as m, \
+          mock.patch("sys.stdout", io.StringIO()):
+        rc = py_pit.main(["--repo", str(td_p), "--target", "calc.py", "--test-cmd", "true"])
+      self.assertEqual(rc, 0)
+      self.assertEqual(m.call_args.kwargs["target_rel"], "calc.py")
+      # --- L302: jobs <= 0 still evaluates every mutant ---
+      repo = td_p / "repo"
+      repo.mkdir()
+      (repo / "calc.py").write_text("def f(x):\n  return x + 1\n", encoding="utf-8")
+      (repo / "test_calc.py").write_text(
+          "import unittest, calc\n"
+          "class T(unittest.TestCase):\n"
+          "  def test_ok(self):\n"
+          "    self.assertEqual(calc.f(1), 2)\n"
+          "if __name__ == '__main__': unittest.main()\n",
+          encoding="utf-8",
+      )
+      cmd = f"{sys.executable} -m unittest test_calc.py"
+      for jobs in (0, -3):
+        rep = py_pit.run_mutation_suite(repo, "calc.py", cmd, jobs=jobs)
+        self.assertGreater(rep["total"], 0, jobs)
+        self.assertEqual(len(rep["mutants"]), rep["total"], jobs)
+        self.assertTrue(all(m["status"] == "KILLED" for m in rep["mutants"]), (jobs, rep["mutants"]))
+        self.assertEqual(rep["score_bps"], 10000, jobs)
+
   def test_vitals_monitor_etime_and_runaway_classification(self):
     import vitals_monitor  # noqa: E402
     self.assertEqual(vitals_monitor.parse_etime_seconds("01:30"), 90)
