@@ -189,17 +189,17 @@ class ProcTreeTests(unittest.TestCase):
     (repo / "m.py").write_text("def f(a, b):\n  return a + b - a * b + a - b * a + b\n", encoding="utf-8")
     calls = []
 
-    def fake(_cwd, _cmd, _timeout):
+    def fake(_cwd, _cmd, _timeout, _env=None):
       calls.append(1)
-      if len(calls) == 2:
+      if len(calls) == 3:  # the first mutant, after the two runs of unchanged code
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-      time.sleep(0 if len(calls) == 1 else 0.3)
+      time.sleep(0 if len(calls) < 3 else 0.3)
       return "SURVIVED"
     old = signal.signal(signal.SIGINT, signal.default_int_handler)
     self.addCleanup(signal.signal, signal.SIGINT, old)
     with mock.patch.object(py_pit, "_run_test_cmd", fake), self.assertRaises(KeyboardInterrupt):
       py_pit.run_mutation_suite(repo, "m.py", "true", jobs=1)
-    self.assertLessEqual(len(calls), 3)
+    self.assertIn(len(calls), (3, 4))
 
   def test_background_child_of_a_finished_leader_is_killed(self):
     # The shell exits at once; its child keeps stdout open, so the run lasts until the timeout.

@@ -272,7 +272,7 @@ class LoopMergeTests(unittest.TestCase):
 
   def test_protected_files(self):
     check = loop.auto_improve.check_verifier_taint
-    for name in (".github/x", ".githooks/x", ".arcade-attest/new.json", ".alien-harness/x", ".agents/hooks.json",
+    for name in ("tools/pit_guard/x", ".github/x", ".githooks/x", ".arcade-attest/new.json", ".alien-harness/x", ".agents/hooks.json",
                  ".gitleaks.toml", ".gitleaksignore", "tools/ruff.toml", ".ruff.toml", "pyproject.toml", ".gitattributes",
                  "tools/pele_improve_loop.py", "tools/auto_improve.py", "AGENTS.md", ".alien-harness.sexp"):
       with self.subTest(name=name):
@@ -295,6 +295,51 @@ class LoopMergeTests(unittest.TestCase):
     keep, why = loop.score_candidate(base, {**base, "py_pit_bps": 1, "py_pit_baseline": "TESTS_READ_SOURCE_TEXT"})
     self.assertFalse(keep)
     self.assertIn("source text", why)
+
+  def _main_with_scores(self, scores, *argv):
+    """Runs main() up to the first round, without a cache. `scores` maps a target to (baseline status, bps). Returns (code, output, measured)."""
+    seen, self.live_runs = [], []
+
+    def measure(_repo, live, _model, _tasks, pit_target, **_kwargs):
+      seen.append(pit_target)
+      status, bps = scores.get(pit_target, ("PASS", 10000))
+      out = {"gate_ok": True, "py_pit_target": pit_target, "py_pit_bps": bps, "py_pit_baseline": status,
+             "py_pit_source_readers": ["tests/test_x.py:7"], "py_pit_survived": 1, "py_pit_flaky": 0}
+      if live and status == "PASS":  # like the real one
+        self.live_runs.append(pit_target)
+        out["live_pele"] = {"mean_score": 1.0, "total_calls": 9, "total_cost_usd": 0.0}
+      return out
+    out = io.StringIO()
+    with mock.patch.object(loop, "measure_worktree", measure), mock.patch.object(loop, "_load_pit_cache", dict), \
+        mock.patch.object(loop, "_save_pit_cache"), \
+        mock.patch.object(loop.auto_improve, "resolve_llm_env_key", lambda p: ""), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+      code = loop.main(["--ledger", str(self.root / "runs" / "l.jsonl"), *argv])
+    return code, out.getvalue(), seen
+
+  def test_a_baseline_without_a_score_is_never_improved_on(self):
+    first, second, third = loop.AUTO_PIT_CASCADE[:3]
+    for status, why in (("TESTS_READ_SOURCE_TEXT", "tests/test_x.py:7"), ("BASELINE_FLAKY", "fail or time out")):
+      with self.subTest(status=status):
+        code, out, _ = self._main_with_scores({second: (status, 0)}, "--dry-run", "--pit-target", second)
+        self.assertEqual(code, 1)
+        self.assertIn("STOPPED before any round", out)
+        self.assertIn(why, out)
+        # With several targets, the others still get their turn.
+        code, out, seen = self._main_with_scores({first: (status, 0), second: (status, 0), third: ("PASS", 4000)}, "--dry-run")
+        self.assertEqual((code, seen), (0, [first, second, third]))
+        self.assertIn(f"skipping {second}", out)
+        self.assertIn('"py_pit_baseline": "PASS"', out)
+        keep, reason = loop.score_candidate({"py_pit_bps": 0}, {
+            "gate_ok": True, "py_pit_bps": 1, "py_pit_baseline": status, "py_pit_source_readers": ["tests/test_x.py:7"]})
+        self.assertFalse(keep)
+        self.assertIn(why, reason)
+
+  def test_the_live_baseline_is_measured_once_even_if_the_first_target_is_skipped(self):
+    first, second, third = loop.AUTO_PIT_CASCADE[:3]
+    for first_score, live in ((("BASELINE_FLAKY", 0), second), (("PASS", 10000), first)):
+      code, out, seen = self._main_with_scores({first: first_score, third: ("PASS", 4000)}, "--live-bench")
+      self.assertEqual((code, seen, self.live_runs), (2, [first, second, third], [live]), out)  # 2: no API key
+      self.assertIn("live_pele=mean:1.0", out)
 
   def test_files_of_the_surrounding_checkout_are_never_taken(self):
     (self.root / "private.txt").write_text("not for the public\n")

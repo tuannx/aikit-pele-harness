@@ -7,6 +7,7 @@ Zero external dependencies (Python stdlib only). Inspired by AIKitLLC/alien-pit 
 tuannx/pit-flaky-mcp: generates deterministic AST mutants over a Python target module,
 executes the target test suite in isolated staged copies, classifies mutant stability
 across K runs (KILLED_CONFIRMED / SURVIVED_CONFIRMED / FLAKY_SUSPECT / BASELINE_FLAKY),
+gives no score to tests that read the target's source text (TESTS_READ_SOURCE_TEXT),
 and enforces a basis-points (--min-score-bps) mutation gate with JSON/Markdown reports.
 """
 import argparse
@@ -14,6 +15,7 @@ import ast
 import concurrent.futures
 import copy
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import proc_tree  # noqa: E402
+
+GUARD_DIR = Path(__file__).resolve().parent / "pit_guard"
 
 BINOP_MUTATIONS = {
     ast.Add: ast.Sub,
@@ -162,10 +166,11 @@ def _copy_repo_for_worker(repo_root: Path, dest: Path):
   shutil.copytree(repo_root, dest, ignore=ignore, dirs_exist_ok=True)
 
 
-def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
+def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float, env: dict | None = None):
   proc = subprocess.Popen(
       test_cmd,
       cwd=str(cwd),
+      env=env,
       shell=True,
       stdout=subprocess.DEVNULL,
       stderr=subprocess.DEVNULL,
@@ -184,6 +189,34 @@ def _run_test_cmd(cwd: Path, test_cmd: str, timeout_sec: float):
   finally:
     if proc.poll() is None:
       proc_tree.kill_tree(proc.pid)
+
+
+def _check_baseline(base_dir: Path, target_rel: str, source: str, test_cmd: str, timeout_sec: float, k_runs: int):
+  """Runs the tests on code without a fault. Returns (status, run results, test lines that read the source)."""
+  runs = [_run_test_cmd(base_dir, test_cmd, timeout_sec) for _ in range(max(1, k_runs))]
+  if any(r != "SURVIVED" for r in runs):
+    return "BASELINE_FLAKY", runs, []
+  # Tests that look at the source text see every mutant, whatever it does. Mutants are written by
+  # ast.unparse, which changes quotes and drops comments, so do the same here and watch who reads it.
+  target = base_dir / target_rel
+  target.write_text(ast.unparse(ast.parse(source)) + "\n", encoding="utf-8")
+  log = base_dir.parent / "readers.txt"
+  env = {
+      **os.environ,
+      "PYTHONPATH": os.pathsep.join(filter(None, (str(GUARD_DIR), os.environ.get("PYTHONPATH")))),
+      "PY_PIT_GUARD_TARGET": os.path.realpath(target),
+      "PY_PIT_GUARD_REPO": os.path.realpath(base_dir),
+      "PY_PIT_GUARD_LOG": str(log),
+  }
+  runs.append(_run_test_cmd(base_dir, test_cmd, timeout_sec, env))
+  readers = sorted(set(log.read_text(encoding="utf-8").splitlines())) if log.exists() else []
+  if readers:
+    return "TESTS_READ_SOURCE_TEXT", runs, readers
+  if runs[-1] == "KILLED":
+    target.write_text(source, encoding="utf-8")
+    runs.append(_run_test_cmd(base_dir, test_cmd, timeout_sec))
+    return ("TESTS_READ_SOURCE_TEXT" if runs[-1] == "SURVIVED" else "BASELINE_FLAKY"), runs, []
+  return ("PASS" if runs[-1] == "SURVIVED" else "BASELINE_FLAKY"), runs, []
 
 
 def classify_k_runs(statuses: list[str]) -> str:
@@ -216,20 +249,11 @@ def run_mutation_suite(
   mutants = _collect_mutant_sites(source, max_mutants=max_mutants, lines_filter=lines_filter)
 
   started = time.monotonic()
-  baseline_runs = []
   with tempfile.TemporaryDirectory(prefix="py-pit-base-") as base_tmp:
     base_dir = Path(base_tmp) / "repo"
     _copy_repo_for_worker(repo_root, base_dir)
-    for _ in range(max(1, k_runs)):
-      baseline_runs.append(_run_test_cmd(base_dir, test_cmd, timeout_sec))
-    baseline_status = "PASS" if all(s == "SURVIVED" for s in baseline_runs) else "BASELINE_FLAKY"
-    if baseline_status == "PASS":
-      # Mutants are written by ast.unparse, which changes quotes and drops comments. A test that
-      # compares the source text would fail for every mutant, and so count all of them as killed.
-      (base_dir / target_rel).write_text(ast.unparse(ast.parse(source)) + "\n", encoding="utf-8")
-      baseline_runs.append(_run_test_cmd(base_dir, test_cmd, timeout_sec))
-      if baseline_runs[-1] != "SURVIVED":
-        baseline_status = "TESTS_READ_SOURCE_TEXT" if baseline_runs[-1] == "KILLED" else "BASELINE_FLAKY"
+    baseline_status, baseline_runs, readers = _check_baseline(
+        base_dir, target_rel, source, test_cmd, timeout_sec, k_runs)
 
   if baseline_status != "PASS":
     return {
@@ -237,6 +261,7 @@ def run_mutation_suite(
         "verdict": "block",
         "baseline_status": baseline_status,
         "baseline_runs": baseline_runs,
+        "source_readers": readers,
         "total": len(mutants),
         "killed": 0,
         "timeout": 0,
@@ -387,6 +412,8 @@ def main(argv=None):
       f"survived={report['survived']} flaky={report['flaky']} elapsed={report['elapsed_s']}s"
   )
   if report["verdict"] == "block":
+    for reader in report["source_readers"]:
+      print(f"[py_pit] {reader} reads the source of {report['target']}: test its behaviour instead", file=sys.stderr)
     return 2
   if report["score_bps"] < args.min_score_bps:
     print(f"[py_pit] FAIL: score {report['score_bps']} bps < min {args.min_score_bps} bps", file=sys.stderr)

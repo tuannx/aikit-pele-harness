@@ -15,6 +15,7 @@ Use this skill whenever hardening core logic, raising test rigor, preventing tau
   - `SURVIVED_CONFIRMED`: mutant passes deterministically across all K runs (test gap or equivalent mutant).
   - `FLAKY_SUSPECT`: status changes across K runs (flag `warn`, isolate non-determinism before trusting score).
   - `BASELINE_FLAKY`: unmutated control test failed (hard `block` — untrustworthy verdict).
+  - `TESTS_READ_SOURCE_TEXT`: a test reads the source file of its target, so it can spot mutants by their text (hard `block`, no score).
 
 ## Lane 1: Pure-Alien Leaf Libraries (`alien-pit >= 9000 bps`)
 
