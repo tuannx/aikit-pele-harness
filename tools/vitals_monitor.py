@@ -176,6 +176,19 @@ def prune_stale_pit_dirs(max_age_s: int = 1800, dry_run: bool = False) -> int:
   return removed
 
 
+def _run_capture(argv: list[str], timeout: int) -> str:
+  """Runs argv and returns its stdout, degrading to "" on any OS/timeout failure.
+
+  The watchdog runs unattended every 60s: a missing, slow or killed `ps`/`git`
+  must yield an empty snapshot, never an exception that aborts the loop.
+  """
+  try:
+    res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+  except (OSError, subprocess.SubprocessError):
+    return ""
+  return res.stdout or ""
+
+
 def collect_vitals(
     *,
     dry_run: bool = False,
@@ -183,11 +196,8 @@ def collect_vitals(
     max_cpu_pct: float = 85.0,
     max_high_cpu_s: int = 45,
 ) -> dict:
-  ps = subprocess.run(
-      ["ps", "-axo", "pid,ppid,pgid,%cpu,rss,etime,command"],
-      capture_output=True, text=True, timeout=15,
-  )
-  procs = parse_ps_lines(ps.stdout.splitlines())
+  ps_out = _run_capture(["ps", "-axo", "pid,ppid,pgid,%cpu,rss,etime,command"], 15)
+  procs = parse_ps_lines(ps_out.splitlines())
   killed = []
   for pr in procs:
     why = classify_runaway(
@@ -201,11 +211,8 @@ def collect_vitals(
       killed.append({"pid": pr["pid"], "pgid": pr["pgid"], "reason": why, "killed": ok, "cmd": pr["cmd"][:160]})
 
   pruned = prune_stale_pit_dirs(dry_run=dry_run)
-  wt = subprocess.run(
-      ["git", "-C", str(ROOT), "worktree", "list", "--porcelain"],
-      capture_output=True, text=True, timeout=10,
-  )
-  wt_count = sum(1 for ln in wt.stdout.splitlines() if ln.startswith("worktree "))
+  wt_out = _run_capture(["git", "-C", str(ROOT), "worktree", "list", "--porcelain"], 10)
+  wt_count = sum(1 for ln in wt_out.splitlines() if ln.startswith("worktree "))
   try:
     la1, la5, la15 = os.getloadavg()
   except OSError:
