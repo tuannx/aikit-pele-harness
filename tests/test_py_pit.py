@@ -1354,5 +1354,70 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
             self.assertIn(f"KILLED pid={k['pid']} pgid={k['pgid']}: {k['reason']}", text)
 
 
+class PyPitRunSuiteBehaviourTests(unittest.TestCase):
+  """Behavioural tests for run_mutation_suite baseline, K-run, worker and flaky paths."""
+
+  def _mini_repo(self, tmp):
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    (repo / "calc.py").write_text("def f(x):\n  return x + 1\n", encoding="utf-8")
+    return repo
+
+  def test_k_runs_zero_runs_baseline_and_mutant_once(self):
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._mini_repo(d)
+      counter = Path(d) / "count.txt"
+      cmd = (f"{sys.executable} -c \"open({str(counter)!r}, 'a').write('x')\"")
+      rep = py_pit.run_mutation_suite(repo, "calc.py", cmd, jobs=1, k_runs=0, max_mutants=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual((rep["total"], rep["survived"], rep["killed"], rep["flaky"]), (1, 1, 0, 0))
+      self.assertEqual([r["runs"] for r in rep["mutants"]], [["SURVIVED"]])
+      # One baseline run, one ast.unparse baseline run, one mutant run.
+      self.assertEqual(len(counter.read_text(encoding="utf-8")), 3)
+
+  def test_elapsed_s_is_elapsed_not_clock_sum(self):
+    import types
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._mini_repo(d)
+      fake_time = types.SimpleNamespace(monotonic=iter([1000.0, 1000.5]).__next__)
+      failing = f"{sys.executable} -c \"raise SystemExit(1)\""
+      with mock.patch.object(py_pit, "time", fake_time):
+        rep = py_pit.run_mutation_suite(repo, "calc.py", failing, jobs=1, k_runs=1)
+      self.assertEqual(rep["baseline_status"], "BASELINE_FLAKY")
+      self.assertEqual(rep["elapsed_s"], 0.5)
+
+  def test_jobs_zero_clamped_to_one_worker(self):
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._mini_repo(d)
+      passing = f"{sys.executable} -c \"pass\""
+      rep = py_pit.run_mutation_suite(repo, "calc.py", passing, jobs=0, k_runs=1, max_mutants=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual((rep["total"], rep["survived"], rep["killed"], rep["flaky"]), (1, 1, 0, 0))
+
+  def test_flaky_k_runs_not_counted_as_killed(self):
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._mini_repo(d)
+      seq = Path(d) / "seq.txt"
+      runner = Path(d) / "scripted_runner.py"
+      runner.write_text(
+          "import pathlib, sys\n"
+          f"p = pathlib.Path({str(seq)!r})\n"
+          "n = int(p.read_text()) if p.exists() else 0\n"
+          "p.write_text(str(n + 1))\n"
+          "sys.exit(0 if n in (0, 1, 2, 4) else 1)\n",
+          encoding="utf-8",
+      )
+      cmd = f"{sys.executable} {runner}"
+      rep = py_pit.run_mutation_suite(repo, "calc.py", cmd, jobs=1, k_runs=2, max_mutants=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual((rep["killed"], rep["survived"], rep["flaky"]), (0, 0, 1))
+      self.assertEqual(rep["verdict"], "warn")
+      self.assertEqual(
+          [(r["runs"], r["stability"], r["status"]) for r in rep["mutants"]],
+          [(["KILLED", "SURVIVED"], "FLAKY_SUSPECT", "KILLED")],
+      )
+
+
 if __name__ == "__main__":
   unittest.main()
