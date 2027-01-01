@@ -1676,6 +1676,73 @@ class PyPitReportFormatAndLinesFilterTests(unittest.TestCase):
       self.assertEqual(seen, [1])
       self.assertEqual((rep["baseline_status"], rep["total"], rep["survived"]), ("PASS", 1, 1))
 
+  def test_worker_count_clamp_table_on_zero_mutant_target(self):
+    """Killers for both `int_const 1->0` sites of the worker-count clamp (L302:
+    `worker_count = max(1, min(jobs, len(mutants) or 1))`):
+    - the `max(1, ...)` floor: with a zero-mutable-site target OR jobs <= 0 the
+      pool must still be built with exactly one worker (a 0-worker pool raises
+      ValueError and would silently report zero mutants / 10000 bps);
+    - the `len(mutants) or 1` clamp: on a zero-mutant target the worker count is
+      still compared against the 1 floor, never against 0.
+    """
+
+    class _SpyJobs:
+      """Comparable stand-in for `jobs` that records every int it is compared with."""
+
+      def __init__(self):
+        self.compared = []
+
+      def __gt__(self, other):
+        self.compared.append(other)
+        return False
+
+      def __lt__(self, other):
+        self.compared.append(other)
+        return True
+
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      # `plain.py` has no mutable AST site: no int 0/1, bool, binop, compare or boolop.
+      (td_p / "plain.py").write_text('def f():\n  return "ok"\n', encoding="utf-8")
+      (td_p / "test_plain.py").write_text(
+          "import unittest, plain\n"
+          "class T(unittest.TestCase):\n"
+          "  def test_ok(self):\n"
+          "    self.assertEqual(plain.f(), 'ok')\n"
+          "if __name__ == '__main__': unittest.main()\n",
+          encoding="utf-8",
+      )
+      plain_cmd = f"{sys.executable} -m unittest test_plain.py"
+      # (a) jobs <= 0 and a positive jobs value all keep the 1-worker floor
+      for jobs in (0, -2, 3):
+        rep = py_pit.run_mutation_suite(td_p, "plain.py", plain_cmd, jobs=jobs)
+        self.assertEqual(rep["verdict"], "pass", (jobs, rep))
+        self.assertEqual((rep["total"], rep["mutants"]), (0, []), (jobs, rep))
+        self.assertEqual(rep["score_bps"], 10000, (jobs, rep))
+      # (b) the zero-mutant clamp feeds the comparison with 1, not with 0
+      spy = _SpyJobs()
+      rep = py_pit.run_mutation_suite(td_p, "plain.py", plain_cmd, jobs=spy)
+      self.assertEqual(rep["verdict"], "pass", rep)
+      self.assertEqual((rep["total"], rep["mutants"]), (0, []), rep)
+      self.assertIn(1, spy.compared, "worker count must be compared against the 1 floor")
+      self.assertNotIn(0, spy.compared, "zero-mutant clamp must not degrade to 0")
+      # (a) repeated on a mutable target: jobs <= 0 still evaluates every mutant
+      (td_p / "calc.py").write_text("def f(x):\n  return x + 1\n", encoding="utf-8")
+      (td_p / "test_calc.py").write_text(
+          "import unittest, calc\n"
+          "class T(unittest.TestCase):\n"
+          "  def test_ok(self):\n"
+          "    self.assertEqual(calc.f(1), 2)\n"
+          "if __name__ == '__main__': unittest.main()\n",
+          encoding="utf-8",
+      )
+      calc_cmd = f"{sys.executable} -m unittest test_calc.py"
+      for jobs in (0, -2):
+        rep = py_pit.run_mutation_suite(td_p, "calc.py", calc_cmd, jobs=jobs, max_mutants=1)
+        self.assertEqual(rep["verdict"], "pass", (jobs, rep))
+        self.assertEqual((rep["total"], len(rep["mutants"])), (1, 1), (jobs, rep))
+        self.assertEqual(rep["score_bps"], 10000, (jobs, rep))
+
 
 if __name__ == "__main__":
   unittest.main()
