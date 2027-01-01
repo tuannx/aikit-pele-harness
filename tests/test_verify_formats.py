@@ -128,6 +128,60 @@ class OfficeFormatTests(unittest.IsolatedAsyncioTestCase):
           [],
       )
 
+  async def test_xlsx_live_formula_requirement_enforced_only_when_requested(self):
+    with tempfile.TemporaryDirectory() as d:
+      no_formula = os.path.join(d, "static.xlsx")
+      with zipfile.ZipFile(no_formula, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c><v>42.5</v></c></row></sheetData></worksheet>",
+        )
+      # Requested live formulas, none present -> gap
+      gaps = await verify.check(
+          LocalSession("x", d, quiet=True),
+          {"files": [no_formula], "dirs": [], "members": [], "xlsx_formulas": True},
+      )
+      self.assertTrue(any("no live Excel formulas" in g for g in gaps), gaps)
+      # Not requested -> passes
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [no_formula], "dirs": [], "members": [], "xlsx_formulas": False},
+          ),
+          [],
+      )
+
+      # With a live <f> formula -> passes when requested
+      with_formula = os.path.join(d, "dynamic.xlsx")
+      with zipfile.ZipFile(with_formula, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c><f>SUM(A1:A2)</f><v>42.5</v></c></row></sheetData></worksheet>",
+        )
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [with_formula], "dirs": [], "members": [], "xlsx_formulas": True},
+          ),
+          [],
+      )
+
+      # Non-.xlsx file must ignore xlsx_formulas even when True
+      json_file = os.path.join(d, "ok.json")
+      with open(json_file, "w") as fh:
+        fh.write('{"v": 1}')
+      self.assertEqual(
+          await verify.check(
+              LocalSession("x", d, quiet=True),
+              {"files": [json_file], "dirs": [], "members": [], "xlsx_formulas": True},
+          ),
+          [],
+      )
+
   async def test_json_malformed_nan_placeholder_and_py_syntax_flagged(self):
     with tempfile.TemporaryDirectory() as d:
       cases = [
