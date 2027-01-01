@@ -3,6 +3,7 @@
 """The improvement loop reaches main only through a PR with green CI. Uses local git repos, no network."""
 import contextlib
 import http.client
+import inspect
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import pele_improve_loop as loop  # noqa: E402
+import vitals_monitor  # noqa: E402
 
 REAL_API = loop._github_api_json
 GREEN = {name: "success" for name in loop.REQUIRED_CHECKS}
@@ -468,6 +470,11 @@ class LoopMergeTests(unittest.TestCase):
       result = loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS - 9) + "LAST-LINE", "", "deepseek", "m", "openai", "K")
     self.assertIn("LAST-LINE", sent[0])
     self.assertEqual(result, (False, "empty reviewer response (stop reason: length)"))
+
+  def test_the_watchdog_leaves_the_loop_its_own_time_limits(self):
+    limits = inspect.signature(vitals_monitor.classify_runaway).parameters
+    self.assertGreater(limits["max_harness_s"].default, max(loop.AGENT_TIMEOUT_S, loop.REVIEW_TIMEOUT_S))
+    self.assertGreater(limits["max_suite_s"].default, loop.GATE_TIMEOUT_S)
 
   def test_a_gate_that_does_not_finish_fails(self):
     def gate(cmd, **kw):
