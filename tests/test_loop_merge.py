@@ -19,6 +19,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import pele_improve_loop as loop  # noqa: E402
+import red_blue  # noqa: E402
 import vitals_monitor  # noqa: E402
 
 REAL_API = loop._github_api_json
@@ -47,6 +48,7 @@ class LoopMergeTests(unittest.TestCase):
     self.merged = False
     self.during_ci = lambda: None
     self.agent_also = self.tests_also = lambda wt: None
+    self.agent_prompts = []
     self.agent_hangs, self.agent_cost = False, 0
     # The pre-push hook runs these tests with GIT_DIR set, which would send every git command here to the real repo.
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -211,7 +213,7 @@ class LoopMergeTests(unittest.TestCase):
     with mock.patch.object(loop.proc_tree, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
       self.assertEqual(loop._git("fetch").returncode, 124)
 
-  def _main(self, rounds=1):
+  def _main(self, rounds=1, options=("--no-review", "--red-blue", "off")):
     """Runs the real main() with a stub agent that adds a line to a.txt. Returns (exit code, output, start texts)."""
     starts, real_run = [], loop.proc_tree.run
 
@@ -220,12 +222,14 @@ class LoopMergeTests(unittest.TestCase):
         return real_run(cmd, **kwargs)
       file = Path(cmd[1]) / "a.txt"
       starts.append(file.read_text())
+      self.agent_prompts.append(json.loads(kwargs["input"])["message"])
       file.write_text(file.read_text() + "improved\n")
       self.agent_also(Path(cmd[1]))
       if self.agent_hangs:
         raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=b'{"type": "tool_execution_start"}\n{"cut o')
       usage = {"type": "message_end", "message": {"usage": {"cost": {"total": self.agent_cost}}}}
-      return subprocess.CompletedProcess(cmd, 0, f"not json\n{json.dumps(usage)}\n", "")
+      said = {"type": "message_update", "assistantMessageEvent": {"type": "text_end", "content": "MAIN-AGENT-THOUGHT"}}
+      return subprocess.CompletedProcess(cmd, 0, f"not json\n{json.dumps(said)}\n{json.dumps(usage)}\n", "")
 
     def measure(repo, *_args, **_kwargs):
       if Path(repo) != self.root:
@@ -240,7 +244,7 @@ class LoopMergeTests(unittest.TestCase):
         mock.patch.object(ai, "build_alien_harness_live_cmd", lambda _bin, wt, *a: ["agent", str(wt)]), \
         mock.patch.object(ai, "resolve_llm_env_key", lambda p: "K"), \
         contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-      code = loop.main(["--rounds", str(rounds), "--no-review", "--pr-merge-repo", "o/r", "--auto-push", "fork",
+      code = loop.main(["--rounds", str(rounds), *options, "--pr-merge-repo", "o/r", "--auto-push", "fork",
                         "--ledger", str(self.root / "runs" / "l.jsonl")])
     return code, out.getvalue(), starts
 
@@ -251,6 +255,60 @@ class LoopMergeTests(unittest.TestCase):
     self.assertIn("agent stopped after", out)
     self.assertIn("spend $0.8000 >= ceiling $0.50", out)  # it cannot report what it cost
     self.assertIn("kept=True", out)
+
+  def _with_teams(self, mode, failed, **kwargs):
+    """Runs one round after `failed` discarded ones. Returns what the teams and the reviewer were asked, and the round's ledger entry."""
+    asked = []
+
+    def ask(_wt, prompt, *_args):
+      asked.append(prompt)
+      if "INDEPENDENT READ-ONLY" in prompt:
+        return '{"verdict": "APPROVE", "summary": "fine", "blocking_issues": []}', "", 9.0
+      return json.dumps({"points": [f"POINT-{len(asked)}"]}), "", 0.01
+    ledger = self.root / "runs" / "l.jsonl"
+    ledger.parent.mkdir(exist_ok=True)
+    rows = [{"round": 1, "py_pit_target": "verify.py", "kept": False, "role": "r", "reason": "BEFORE-THE-LAST-SUCCESS"}] * 5
+    rows += [{"round": 1, "py_pit_target": "verify.py", "kept": True}]
+    rows += [{"round": 1, "py_pit_target": "verify.py", "kept": False, "role": "r", "reason": "OLD-REASON"}] * failed
+    rows += [{"round": 1, "py_pit_target": "serve.py", "kept": False, "role": "r", "reason": "OTHER-TARGET"}] * 5
+    ledger.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with mock.patch.object(loop, "_ask_read_only", ask):
+      code, out, _starts = self._main(options=("--red-blue", mode) if mode else (), **kwargs)
+    self.assertEqual(code, 0, out)
+    return asked, json.loads(ledger.read_text().splitlines()[-1])
+
+  def test_the_teams_are_asked_only_by_option_or_when_stuck(self):
+    for mode, failed, expected in (("off", 9, 1), ("stuck", 2, 1), (None, 2, 1), ("always", 0, 5), ("stuck", 3, 5), (None, 3, 5)):
+      with self.subTest(mode=mode, failed=failed):
+        asked, entry = self._with_teams(mode, failed)
+        self.assertEqual(len(asked), expected)  # the reviewer, and two teams before the plan and the commit
+        self.assertEqual(sorted(entry["red_blue"]), ["plan", "release"] if expected == 5 else [])
+        self.assertAlmostEqual(entry["spend_usd_est"], self.agent_cost + 0.01 * (expected - 1))
+        self.assertTrue(entry["kept"])
+
+  def test_the_teams_see_neither_each_other_nor_the_main_agent(self):
+    asked, entry = self._with_teams("stuck", 3)
+    plan_blue, plan_red, release_blue, release_red, reviewer = asked
+    for prompt in asked[:4]:
+      self.assertNotRegex(prompt, "POINT-|MAIN-AGENT-THOUGHT")
+    for prompt in (plan_blue, plan_red):
+      self.assertIn("OLD-REASON", prompt)
+      self.assertNotRegex(prompt, "OTHER-TARGET|BEFORE-THE-LAST-SUCCESS")
+    for prompt in (release_blue, release_red):
+      self.assertIn("+improved", prompt)
+    self.assertIn("  BLUE: POINT-1\n  RED: POINT-2\n", self.agent_prompts[-1])
+    self.assertIn("  BLUE: POINT-3\n  RED: POINT-4\n", reviewer)
+    self.assertNotIn("POINT-1", reviewer)
+    self.assertEqual(entry["red_blue"]["release"], {"blue": ["POINT-3"], "red": ["POINT-4"]})
+
+  def test_an_unusable_answer_of_a_team_gives_no_points(self):
+    for reply, points in (
+        ('```json\n{"points": ["a\\n b", "", 3, "c"]}\n```', ["a b", "c"]), ('{"points": []}', []), ('{"points": "abc"}', []),
+        ('{"other": 1}', []), ("no json", []), ("} {", []), ("", []),
+        (json.dumps({"points": ["x" * 999] * 9}), ["x" * red_blue.MAX_POINT_CHARS] * red_blue.MAX_POINTS),
+    ):
+      self.assertEqual(red_blue.parse_points(reply), points, reply[:40])
+    self.assertEqual(red_blue.as_text({"blue": [], "red": []}), "")
 
   def test_no_round_is_paid_for_after_the_target_is_saturated(self):
     self.agent_also = lambda wt: (wt / "a.txt").write_text("improved\n" * 50)

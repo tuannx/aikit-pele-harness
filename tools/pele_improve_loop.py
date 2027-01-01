@@ -33,6 +33,7 @@ import auto_improve  # noqa: E402
 import colab_batch  # noqa: E402
 import pit_mcp  # noqa: E402
 import pit_triage  # noqa: E402
+import red_blue  # noqa: E402
 import proc_tree  # noqa: E402
 import py_pit  # noqa: E402
 
@@ -95,6 +96,7 @@ AGENT_TIMEOUT_S = 900
 AGENT_WORK_S = 540  # after this, the feedback tool tells the agent to clean up and finish
 TIMED_OUT_COST_USD = 0.40  # alien-harness reports the cost only at the end; 900 s are enough for about 5 of the longest answers
 AGENT_MAX_OUTPUT_TOKENS = 64_000
+STUCK_AFTER = 3  # discarded rounds in a row on one target: each role has had a turn
 GATE_TIMEOUT_S = 300  # about a minute, more on a busy computer
 REVIEW_TIMEOUT_S = 400  # 64,000 tokens take about 3 minutes
 PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
@@ -231,6 +233,45 @@ def parse_review_verdict(text: str) -> tuple[bool, str]:
 MAX_REVIEW_CHARS = 40_000
 
 
+def _ask_read_only(
+    wt_dir: Path, prompt: str, provider: str, model: str, api_dialect: str, key_env: str,
+) -> tuple[str, str, float]:
+  """Asks a fresh, read-only alien-harness session. Returns (reply, why there is none, cost in USD)."""
+  reply = stop_reason = ""
+  with tempfile.TemporaryDirectory(prefix="pele-review-db-") as db, auto_improve._macos_tls_bridge_if_needed(provider, "", AGENT_MAX_OUTPUT_TOKENS) as eff_base:
+    cmd = auto_improve.build_alien_harness_reviewer_cmd(
+        auto_improve._alien_harness_bin(), wt_dir, db,
+        provider, model, api_dialect, eff_base, key_env,
+    )
+    try:
+      proc = proc_tree.run(
+          cmd,
+          input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
+          timeout=REVIEW_TIMEOUT_S,
+      )
+    except subprocess.TimeoutExpired:
+      return "", f"no reviewer response after {REVIEW_TIMEOUT_S} s", TIMED_OUT_COST_USD * REVIEW_TIMEOUT_S / AGENT_TIMEOUT_S
+  events = _json_lines(proc.stdout)
+  for ev in events:
+    if ev.get("type") == "message_update":
+      ame = ev.get("assistantMessageEvent") or {}
+      if ame.get("type") == "text_end":
+        reply = str(ame.get("content", ""))
+    elif ev.get("type") == "message_end":
+      stop_reason = (ev.get("message") or {}).get("stopReason") or ""
+  problem = "" if reply.strip() else f"empty reviewer response (stop reason: {stop_reason or 'unknown'})"
+  return reply, problem, _agent_cost_usd(events)
+
+
+def _failed_in_a_row(ledger_path: Path, target: str) -> list[str]:
+  """Why the last rounds on `target` were discarded, back to the last one that was kept. Includes earlier runs."""
+  reasons = []
+  for entry in _json_lines(ledger_path.read_text(encoding="utf-8", errors="replace")):
+    if entry.get("round") and entry.get("py_pit_target") == target:
+      reasons = [] if entry.get("kept") else [*reasons, f"{entry.get('role')}: {entry.get('reason')}"[:300]]
+  return reasons
+
+
 def run_independent_review(
     wt_dir: Path,
     role: str,
@@ -241,6 +282,7 @@ def run_independent_review(
     model: str,
     api_dialect: str,
     key_env: str,
+    team_notes: str = "",
 ) -> tuple[bool, str]:
   """Runs a fresh, read-only independent reviewer alien-harness agent on the candidate diff."""
   if len(diff_patch) > MAX_REVIEW_CHARS:  # never let a part go unseen
@@ -257,32 +299,14 @@ def run_independent_review(
       "3. Clean, minimal, maintainable diff.\n"
       "4. Tests check behaviour. Reject any test that only compares source text or that would pass with broken code.\n\n"
       f"```diff\n{diff_patch}\n```\n\n"
+      + (f"A red and a blue team looked at it separately. Both can be wrong: check each point yourself, and block only "
+         f"for a problem that you have confirmed.\n{team_notes}\n\n" if team_notes else "") +
       "Respond ONLY with a single JSON object (no extra prose):\n"
       '{"verdict": "APPROVE" or "REQUEST_CHANGES", "summary": "<1 sentence>", "blocking_issues": []}'
   )
-  reply = stop_reason = ""
-  with tempfile.TemporaryDirectory(prefix="pele-review-db-") as db, auto_improve._macos_tls_bridge_if_needed(provider, "", AGENT_MAX_OUTPUT_TOKENS) as eff_base:
-    cmd = auto_improve.build_alien_harness_reviewer_cmd(
-        auto_improve._alien_harness_bin(), wt_dir, db,
-        provider, model, api_dialect, eff_base, key_env,
-    )
-    try:
-      proc = proc_tree.run(
-          cmd,
-          input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-          timeout=REVIEW_TIMEOUT_S,
-      )
-    except subprocess.TimeoutExpired:
-      return False, f"no reviewer response after {REVIEW_TIMEOUT_S} s"
-    for ev in _json_lines(proc.stdout):
-      if ev.get("type") == "message_update":
-        ame = ev.get("assistantMessageEvent") or {}
-        if ame.get("type") == "text_end":
-          reply = str(ame.get("content", ""))
-      elif ev.get("type") == "message_end":
-        stop_reason = (ev.get("message") or {}).get("stopReason") or ""
-  if not reply.strip():
-    return False, f"empty reviewer response (stop reason: {stop_reason or 'unknown'})"
+  reply, problem, _cost = _ask_read_only(wt_dir, prompt, provider, model, api_dialect, key_env)
+  if problem:
+    return False, problem
   return parse_review_verdict(reply)
 
 
@@ -562,7 +586,7 @@ def score_candidate(baseline: dict, candidate: dict) -> tuple[bool, str]:
   return False, "no measurable improvement over baseline"
 
 
-def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_notes: list[str]) -> str:
+def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_notes: list[str], advice: str = "") -> str:
   """Builds a concrete, script-first, evidence-grounded prompt for alien-harness in one loop round."""
   pit_target = baseline.get("py_pit_target", "verify.py")
   pit_tests = PIT_TARGETS.get(pit_target, "tests/test_verify_paths.py tests/test_verify_formats.py")
@@ -581,6 +605,8 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       f"alien_pit={baseline.get('alien_pit_bps', 0)} bps, live_pele=({live_summary}).\n"
       f"Pre-triaged surviving {pit_target} mutants (with exact source snippets):\n{surv_context}\n"
       f"Prior discarded attempts (do NOT repeat):\n{prior}\n\n"
+      + (f"Advice from a separate blue team (how to succeed) and red team (what will go wrong). It can be wrong; the "
+         f"instructions below come first:\n{advice}\n\n" if advice else "") +
       "Instructions (prioritize scripting & minimal turns):\n"
       "1. Use the pre-triaged snippets above — do NOT waste turns reading entire 1000-line files. "
       "Read only the exact target test section, then apply ONE surgical, script-friendly improvement:\n"
@@ -600,6 +626,20 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       "6. After each edit, call the MCP tool `surviving_mutants` to see which mutants your tests still miss "
       "(all of them, not only those above). Continue until none is left that a behavioural test can catch, or until it says "
       "that time is up. Leave no helper files behind."
+  )
+
+
+def _plan_facts(role: str, baseline: dict, failures: list[str]) -> str:
+  """What the red and blue team learn before a round."""
+  target = baseline["py_pit_target"]
+  survivors = pit_triage.build_survivor_context(ROOT, target, baseline.get("py_pit_survivors") or [], limit=12, radius=5)
+  history = "\n".join(f"  - {f}" for f in failures[-6:]) or "  - (none)"
+  return (
+      f"Goal: raise the mutation score of {target} ({baseline['py_pit_bps']} bps) with tests in {PIT_TARGETS[target]}. "
+      f"The agent's role: {role}.\n"
+      "Rules: no test may read the source text of the module; no skipped tests; protected files stay unchanged; all tests and ruff pass.\n"
+      f"Surviving mutants:\n{survivors}\n"
+      f"Failed rounds in a row, oldest first:\n{history}"
   )
 
 
@@ -706,6 +746,11 @@ def main(argv=None):
       help="Python module for py_pit ratchet ('auto' cascades once a target hits 10000 bps)",
   )
   ap.add_argument("--no-review", action="store_true", help="skip independent read-only reviewer agent")
+  ap.add_argument(
+      "--red-blue", default="stuck", choices=red_blue.MODES,
+      help=f"ask a separate red and blue team before the plan and before the commit: when {STUCK_AFTER} rounds in a row "
+           "failed on the target (stuck, the default), in every round (always), or never (off)",
+  )
   ap.add_argument("--auto-merge", action="store_true", help="auto fast-forward approved commits into active non-main branch and clean worktree")
   ap.add_argument("--auto-push", default="", help="git remote to push after auto-merge (e.g. 'tuannx')")
   ap.add_argument("--pr-merge-repo", default="", help="fork owner/repo (e.g. 'tuannx/aikit-pele-harness') to raise PR and squash-merge into main after each approved round")
@@ -816,6 +861,7 @@ def main(argv=None):
         "provider": args.provider,
         "model": args.model,
         "max_spend_usd": args.max_spend_usd,
+        "red_blue": args.red_blue,
         "baseline": {k: v for k, v in baseline.items() if k != "py_pit_survivors"},
     }
     print(json.dumps(plan, indent=2))
@@ -877,7 +923,18 @@ def main(argv=None):
     agent_reply = ""
     agent_tools = 0
     try:
-      prompt = build_hypothesis_prompt(role, r_idx, baseline, failed_notes)
+      failures = _failed_in_a_row(ledger_path, pit_target)
+      use_teams = args.red_blue == "always" or (args.red_blue == "stuck" and len(failures) >= STUCK_AFTER)
+      teams = {}
+
+      def ask_team(text):
+        reply, _problem, usd = _ask_read_only(wt_dir, text, args.provider, args.model, args.api_dialect, key_env)
+        return reply, usd
+      if use_teams:
+        print(f"[pele-loop] round {r_idx}: asking the red and blue team ({args.red_blue}; {len(failures)} failed in a row)", flush=True)
+        teams["plan"], usd = red_blue.consult("plan", _plan_facts(role, baseline, failures), ask_team)
+        spend_usd += usd
+      prompt = build_hypothesis_prompt(role, r_idx, baseline, failed_notes, red_blue.as_text(teams.get("plan", {})))
       with tempfile.TemporaryDirectory(prefix="pele-loop-db-") as db, \
           tempfile.TemporaryDirectory(prefix="pele-loop-mcp-", ignore_cleanup_errors=True) as mcp_dir, \
           auto_improve._macos_tls_bridge_if_needed(args.provider, "", AGENT_MAX_OUTPUT_TOKENS) as eff_base:
@@ -932,9 +989,14 @@ def main(argv=None):
         spend_usd += float((cand_live or {}).get("total_cost_usd") or 0.0)
         decision_keep, reason = score_candidate(baseline, cand)
         if decision_keep and not args.no_review:
+          if use_teams and len(diff_patch) <= MAX_REVIEW_CHARS:
+            teams["release"], usd = red_blue.consult(
+                "release", f"Goal: {reason}\nChanged files: {changed}\n```diff\n{diff_patch}\n```", ask_team)
+            spend_usd += usd
           review_approved, review_summary = run_independent_review(
               wt_dir, role, changed, diff_patch, reason,
               args.provider, args.model, args.api_dialect, key_env,
+              red_blue.as_text(teams.get("release", {})),
           )
           if not review_approved:
             decision_keep = False
@@ -957,6 +1019,7 @@ def main(argv=None):
                 f"- **Changed files:** `{', '.join(changed)}`\n"
                 f"- **Deterministic gate (`pre_push_gate --full`):** PASS (0 violations)\n"
                 f"- **Independent read-only reviewer:** `APPROVE` — {review_summary or 'n/a'}\n"
+                f"- **Red and blue team:** {'asked before the plan and the commit' if use_teams else 'not needed'}\n"
             )
             merged, pushed, pr_url, merge_note = _pr_and_merge_to_main(
                 branch, sha, wt_dir, remote, args.pr_merge_repo, commit_title, pr_body,
@@ -984,6 +1047,7 @@ def main(argv=None):
           "agent_reply": agent_reply,
           "review_approved": review_approved,
           "review_summary": review_summary,
+          "red_blue": teams,
           "merged": merged,
           "pushed": pushed,
           "pr_url": pr_url,

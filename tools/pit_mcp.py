@@ -76,6 +76,8 @@ class SurvivorCheck:
       return {"error": "the tests fail or time out on the correct code; fix them first"}
     if everything:
       self.all_checked_with = tests
+    elif self.all_checked_with != tests:  # `alive` no longer belongs to one version of the tests
+      self.all_checked_with = None
     missed = rep["survivors"] + rep["flaky_mutants"]
     self.alive = {py_pit.site_key(r) for r in missed + rep["unchecked"]}
     lines = source.split("\n")

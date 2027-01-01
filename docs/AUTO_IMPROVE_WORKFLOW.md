@@ -30,11 +30,29 @@ time is up, because an agent that is stopped in the middle leaves unfinished edi
 The tool runs the agent's tests before its changes are recorded. On macOS it therefore runs in a sandbox: it can
 write only to one temporary folder of the round, has no network except localhost, cannot signal other processes, and
 cannot read the folders with the API key, `gh` or SSH logins. That stops accidents and simple tricks, not code that looks
-for a way out.
+for a way out: it can, for example, still read the environment of running processes.
 
 Since that trial the output limit in the loop is 64,000 tokens per answer (DeepSeek allows 393,216). alien-harness
 reads at most 16 MiB of a streamed answer, about 53,000 tokens, so the macOS bridge in `tools/auto_improve.py` also
 drops the ids and empty fields that DeepSeek repeats for every token.
+
+## Red and Blue Team (`tools/red_blue.py`)
+
+Two extra sessions look at a round twice: before the agent starts (plan) and after the score and the gate passed,
+right before the commit, the PR and the merge (release). The blue team works out how the change succeeds and defends
+it; the red team works out how it fails and attacks it.
+
+| `--red-blue` | When they are asked |
+|---|---|
+| `stuck` (default) | when the last 3 rounds on the target were discarded, also across runs |
+| `always` | in every round |
+| `off` | never |
+
+They are isolated: each is a new read-only session that gets only facts (survivors, reasons of the failed rounds, the
+diff), never what the main agent or the other team thought. Only up to 5 short points per team go back, to the agent
+before the plan and to the independent reviewer before the commit. They cannot approve or reject anything, and an
+unusable answer changes nothing. Their cost counts towards `--max-spend-usd`. With `--no-review` nobody would weigh
+their points at the release, so they are asked only before the plan.
 
 ## Installed Specialized Skills
 

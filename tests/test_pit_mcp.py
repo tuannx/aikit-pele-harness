@@ -61,6 +61,17 @@ class PitMcpTests(unittest.TestCase):
       self.assertEqual(check.run()["not_checked_in_time"], 0)
       self.assertEqual(asked, [2, None, 2])
 
+  def test_going_back_to_earlier_tests_does_not_hide_what_they_miss(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self._tests(G)
+    self.assertEqual(check.run()["still_missed"], 1)  # f
+    check.all_checked_with = check._test_files()  # as after a check of everything that ran out of time before g
+    check.alive = {site for site in map(py_pit.site_key, self.config["survivors"])}
+    self._tests(F)
+    self.assertEqual(check.run()["still_missed"], 1)  # g; f is caught for now
+    self._tests(G)
+    self.assertEqual(check.run()["mutants"], ["L2:9 binop Add->Sub | return x + 5"])
+
   def test_without_time_to_check_everything_again_it_says_so(self):
     check = pit_mcp.SurvivorCheck(self.config)
     self._tests(F + G)
