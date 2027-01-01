@@ -64,7 +64,7 @@ def kill_switch_active() -> tuple[bool, str]:
 # What decides whether a change passes, or tells the reviewer what to do: the agents that write
 # changes must not edit it.
 PROTECTED_DIRS = (".github/", ".githooks/", ".arcade-attest/", ".alien-harness/", ".agents/", "tools/pit_guard/")
-PROTECTED_FILES = ("tools/auto_improve.py", "tools/pele_improve_loop.py", "tools/pit_mcp.py", ".alien-harness.sexp")
+PROTECTED_FILES = ("tools/auto_improve.py", "tools/pele_improve_loop.py", "tools/pit_mcp.py", "tools/red_blue.py", ".alien-harness.sexp")
 PROTECTED_NAMES = (
     "AGENTS.md", "ruff.toml", ".ruff.toml", "pyproject.toml", ".gitleaks.toml", ".gitleaksignore", ".gitattributes",
 )
