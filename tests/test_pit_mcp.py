@@ -1,0 +1,164 @@
+"""pit_mcp.py: the tool that shows the improvement agent which mutants its tests still miss."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+import auto_improve  # noqa: E402
+import pele_improve_loop as loop  # noqa: E402
+import pit_mcp  # noqa: E402
+import py_pit  # noqa: E402
+
+SOURCE = "def f(x):\n  return x + 5\n\n\ndef g(x):\n  return x * 5\n"
+HEAD = "import unittest, calc\nclass T(unittest.TestCase):\n  def test(self):\n"
+F, G = "    self.assertEqual(calc.f(1), 6)\n", "    self.assertEqual(calc.g(2), 10)\n"
+
+
+class PitMcpTests(unittest.TestCase):
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.repo = Path(tmp.name) / "repo"
+    self.repo.mkdir()
+    (self.repo / "calc.py").write_text(SOURCE, encoding="utf-8")
+    self._tests("    pass\n")
+    self.cmd = f"{sys.executable} -m unittest test_calc.py"
+    self.config = {"worktree": str(self.repo), "target": "calc.py", "test_cmd": self.cmd, "max_mutants": 120, "work_s": 600,
+                   "survivors": py_pit.run_mutation_suite(self.repo, "calc.py", self.cmd)["survivors"]}
+
+  def _tests(self, body):
+    (self.repo / "test_calc.py").write_text(HEAD + body, encoding="utf-8")
+
+  def test_each_call_checks_only_what_is_still_missed(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self.assertEqual(len(check.alive), 2)
+    self._tests(F)
+    out = check.run()
+    self.assertEqual((out["still_missed"], out["not_checked_in_time"]), (1, 0))
+    self.assertEqual(out["mutants"], ["L6:9 binop Mult->Div | return x * 5"])
+    self._tests(G)  # f is not tested any more, but its mutant was already caught
+    self.assertEqual(check.run()["still_missed"], 0)
+
+  def test_a_changed_module_is_checked_from_the_start(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self._tests(F + G)
+    self.assertEqual(check.run()["still_missed"], 0)
+    (self.repo / "calc.py").write_text("\n" + SOURCE, encoding="utf-8")
+    self._tests(F)
+    self.assertEqual(check.run()["mutants"], ["L7:9 binop Mult->Div | return x * 5"])
+
+  def test_mutants_left_at_the_deadline_stay_on_the_list(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self._tests(F + G)
+    with mock.patch.object(pit_mcp, "CALL_BUDGET_S", 0):
+      out = check.run()
+    self.assertEqual((out["still_missed"], out["not_checked_in_time"]), (0, 2))
+    out = check.run()
+    self.assertEqual((out["still_missed"], out["not_checked_in_time"]), (0, 0))
+
+  def test_the_agent_is_told_when_to_finish(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self._tests(F + G)
+    self.assertRegex(check.run()["next"], r"^(10|9)\.\d minutes left")
+    check.stop_at = pit_mcp.time.monotonic() + 25  # enough for this check, not for another edit
+    self.assertEqual((check.run() | {"mutants": []}), {"still_missed": 0, "not_checked_in_time": 0, "mutants": [], "next": pit_mcp.STOP})
+    check.stop_at = pit_mcp.time.monotonic()
+    with mock.patch.object(pit_mcp.py_pit, "run_mutation_suite", side_effect=AssertionError("must not run")):
+      self.assertEqual(check.run(), {"next": pit_mcp.STOP})
+
+  def test_problems_are_explained_and_the_server_keeps_running(self):
+    config = self.repo.parent / "config.json"
+    config.write_text(json.dumps(self.config), encoding="utf-8")
+    call = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "surviving_mutants", "arguments": {}}}
+    server = subprocess.Popen([sys.executable, pit_mcp.__file__, str(config)], text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    self.addCleanup(server.stdout.close)
+    self.addCleanup(server.wait, 20)
+    self.addCleanup(server.stdin.close)
+
+    def ask(msg):
+      server.stdin.write(json.dumps({"id": 1, **msg}) + "\n")
+      server.stdin.flush()
+      return json.loads(server.stdout.readline())
+    self.assertEqual(ask({"method": "initialize"})["result"]["serverInfo"]["name"], "py-pit")
+    server.stdin.write('{"method": "notifications/initialized"}\n')  # gets no answer
+    self.assertEqual([t["name"] for t in ask({"method": "tools/list"})["result"]["tools"]], ["surviving_mutants"])
+    self.assertIn("error", ask({"method": "tools/call", "params": {"name": "other"}}))
+    for body, why in (("    self.assertEqual(calc.f(1), 7)\n", "fail or time out on the correct code"),
+                      ("    self.assertIn('x + 5', open('calc.py').read())\n", "reads the source text")):
+      self._tests(body)
+      result = ask(call)["result"]
+      self.assertTrue(result["isError"])
+      self.assertIn(why, result["content"][0]["text"])
+    (self.repo / "calc.py").write_text("def f(:\n", encoding="utf-8")
+    self.assertIn("SyntaxError", ask(call)["result"]["content"][0]["text"])
+    (self.repo / "calc.py").write_text(SOURCE, encoding="utf-8")
+    self._tests(F + G)
+    result = ask(call)["result"]
+    self.assertFalse(result["isError"])
+    self.assertEqual(json.loads(result["content"][0]["text"])["still_missed"], 0)
+
+  def test_the_loop_attaches_it_instead_of_the_default_servers(self):
+    baseline = {"py_pit_target": "verify.py", "py_pit_survivors": self.config["survivors"]}
+    with tempfile.TemporaryDirectory() as d:
+      args = loop._feedback_mcp_args(d, self.repo, baseline)
+      config = json.loads(Path(args[-1].split()[-1]).read_text(encoding="utf-8"))
+      self.assertEqual(len(pit_mcp.SurvivorCheck({**config, "target": "calc.py"}).alive), 2)
+    self.assertEqual((config["worktree"], config["max_mutants"]), (str(self.repo), 0))
+    self.assertIn("tests/test_verify_paths.py", config["test_cmd"])
+    self.assertGreater(int(args[args.index("--mcp-timeout-ms") + 1]), pit_mcp.CALL_BUDGET_S * 1000)
+    self.assertGreater(loop.AGENT_TIMEOUT_S, config["work_s"] + pit_mcp.CALL_BUDGET_S)
+    cmd = auto_improve.build_alien_harness_live_cmd("ah", self.repo, "db", "p", "m", "", "", "K", args)
+    self.assertEqual([c.split("=")[0] for c in cmd if c.startswith(("py-pit=", "pele-calc=", "pit-flaky="))], ["py-pit"])
+
+
+class OutputLimitTests(unittest.TestCase):
+  def test_only_a_lower_limit_is_raised(self):
+    for body, limit, expected in (
+        (b'{"max_tokens":4096,"stream":true}', 16000, {"max_tokens": 16000, "stream": True}),
+        (b'{"max_tokens":4096}', 0, {"max_tokens": 4096}),
+        (b'{"max_tokens":32000}', 16000, {"max_tokens": 32000}),
+        (b'{"stream":true}', 16000, {"stream": True}),
+        (b"[1]", 16000, [1]),
+    ):
+      self.assertEqual(json.loads(auto_improve._raise_output_limit(body, limit)), expected)
+    self.assertEqual(auto_improve._raise_output_limit(b"", 16000), b"")
+
+  def test_the_bridge_sends_the_raised_limit(self):
+    seen = []
+
+    class Api(BaseHTTPRequestHandler):
+      def do_POST(self):  # noqa: N802
+        seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+      def log_message(self, *a):
+        pass
+    api = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    self.addCleanup(api.server_close)
+    self.addCleanup(api.shutdown)
+    connect = auto_improve.http.client.HTTPConnection
+    with mock.patch.object(auto_improve.sys, "platform", "darwin"), \
+        mock.patch.object(auto_improve.os.path, "isfile", return_value=False), \
+        mock.patch.object(auto_improve.http.client, "HTTPSConnection",
+                          lambda *_a, **_k: connect("127.0.0.1", api.server_port, timeout=10)), \
+        auto_improve._macos_tls_bridge_if_needed("deepseek", "", 16000) as base:
+      client = connect("127.0.0.1", int(base.rpartition(":")[2]), timeout=10)
+      self.addCleanup(client.close)
+      client.request("POST", "/v1/chat", body=b'{"max_tokens":4096}')
+      self.assertEqual(client.getresponse().read(), b"ok")
+    self.assertEqual(seen, [{"max_tokens": 16000}])
+
+
+if __name__ == "__main__":
+  unittest.main()

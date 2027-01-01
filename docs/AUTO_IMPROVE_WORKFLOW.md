@@ -18,6 +18,15 @@ This document describes the local macOS autonomous self-improvement architecture
   switch (`~/.pele-improve-kill` or `PELE_IMPROVE_KILL=1`), verifier-taint blocking, rate caps,
   merge to the fork's `main` only through a PR with green CI, zero repo secrets, and zero Kaggle submission without owner GO.
 
+## Feedback for the Improvement Agent (`tools/pit_mcp.py`)
+
+`tools/pele_improve_loop.py` attaches one MCP server to the agent. Its tool `surviving_mutants` runs
+the agent's tests and lists the mutants they still miss. In a trial with 3 modules and 2 runs of each
+setup (`deepseek-flash`, 16,000 output tokens), the average gain per round was 3829 bps with it, 923
+bps without any MCP server, and 962 bps with `pele-calc` and `pit-flaky`, which were hardly ever used.
+A round took about 3 times as long and cost about twice as much. The tool also tells the agent when its
+time is up, because an agent that is stopped in the middle leaves unfinished edits behind.
+
 ## Installed Specialized Skills
 
 Available both globally (`~/.gemini/config/skills/`) and natively inside `alien-harness`

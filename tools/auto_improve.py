@@ -64,7 +64,7 @@ def kill_switch_active() -> tuple[bool, str]:
 # What decides whether a change passes, or tells the reviewer what to do: the agents that write
 # changes must not edit it.
 PROTECTED_DIRS = (".github/", ".githooks/", ".arcade-attest/", ".alien-harness/", ".agents/", "tools/pit_guard/")
-PROTECTED_FILES = ("tools/auto_improve.py", "tools/pele_improve_loop.py", ".alien-harness.sexp")
+PROTECTED_FILES = ("tools/auto_improve.py", "tools/pele_improve_loop.py", "tools/pit_mcp.py", ".alien-harness.sexp")
 PROTECTED_NAMES = (
     "AGENTS.md", "ruff.toml", ".ruff.toml", "pyproject.toml", ".gitleaks.toml", ".gitleaksignore", ".gitattributes",
 )
@@ -453,8 +453,9 @@ def build_alien_harness_live_cmd(
     api_dialect: str,
     api_base: str,
     key_env: str,
+    mcp_args: list[str] | None = None,
 ) -> list[str]:
-  """Builds the alien-harness live RPC command wired with DeepSeek + dual stdio MCP servers."""
+  """Builds the alien-harness live RPC command. `mcp_args` replaces the default pele-calc and pit-flaky servers."""
   py = _python_bin()
   cmd = [
       ah, "--mode", "rpc", "--live-llm",
@@ -467,14 +468,16 @@ def build_alien_harness_live_cmd(
       "--max-turns", "64",
       "--sandbox", "auto",
       "--trust-repo-hooks",
-      "--mcp-stdio", f"pele-calc={py} {wt_dir / 'tools' / 'pele_calc_mcp.py'}",
   ]
+  if mcp_args is None:
+    mcp_args = ["--mcp-stdio", f"pele-calc={py} {wt_dir / 'tools' / 'pele_calc_mcp.py'}"]
+    if DEFAULT_PIT_FLAKY_MCP.is_file():
+      mcp_args += ["--mcp-stdio", f"pit-flaky={py} {DEFAULT_PIT_FLAKY_MCP}"]
+  cmd += mcp_args
   if api_dialect:
     cmd += ["--api-dialect", api_dialect]
   if api_base:
     cmd += ["--api-base", api_base]
-  if DEFAULT_PIT_FLAKY_MCP.is_file():
-    cmd += ["--mcp-stdio", f"pit-flaky={py} {DEFAULT_PIT_FLAKY_MCP}"]
   return cmd
 
 
@@ -506,9 +509,24 @@ def build_alien_harness_reviewer_cmd(
   return cmd
 
 
+def _raise_output_limit(body: bytes, max_output_tokens: int) -> bytes:
+  try:
+    data = json.loads(body)
+  except ValueError:
+    return body
+  if not isinstance(data, dict) or not 0 < data.get("max_tokens", 0) < max_output_tokens:
+    return body
+  return json.dumps({**data, "max_tokens": max_output_tokens}).encode("utf-8")
+
+
 @contextlib.contextmanager
-def _macos_tls_bridge_if_needed(provider: str, api_base: str):
-  """Loopback HTTPS bridge on macOS when alien's Linux-only CA paths are absent."""
+def _macos_tls_bridge_if_needed(provider: str, api_base: str, max_output_tokens: int = 0):
+  """Loopback HTTPS bridge on macOS when alien's Linux-only CA paths are absent.
+
+  alien-harness always asks for at most 4096 output tokens and has no option for it. An agent that
+  thinks longer is cut off before it edits anything. `max_output_tokens` raises the limit on the way
+  through the bridge; without the bridge it has no effect.
+  """
   if (
       sys.platform != "darwin"
       or api_base
@@ -524,7 +542,7 @@ def _macos_tls_bridge_if_needed(provider: str, api_base: str):
   class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
       length = int(self.headers.get("Content-Length", "0"))
-      body = self.rfile.read(length) if length > 0 else b""
+      body = _raise_output_limit(self.rfile.read(length) if length > 0 else b"", max_output_tokens)
       fwd_headers = {
           k: v for k, v in self.headers.items()
           if k.lower() in ("authorization", "content-type", "accept", "x-api-key", "anthropic-version")

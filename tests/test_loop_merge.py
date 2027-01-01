@@ -4,6 +4,7 @@
 import contextlib
 import http.client
 import io
+import json
 import os
 import re
 import subprocess
@@ -44,6 +45,7 @@ class LoopMergeTests(unittest.TestCase):
     self.merged = False
     self.during_ci = lambda: None
     self.agent_also = self.tests_also = lambda wt: None
+    self.agent_hangs, self.agent_cost = False, 0
     # The pre-push hook runs these tests with GIT_DIR set, which would send every git command here to the real repo.
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     for patch in (
@@ -218,7 +220,10 @@ class LoopMergeTests(unittest.TestCase):
       starts.append(file.read_text())
       file.write_text(file.read_text() + "improved\n")
       self.agent_also(Path(cmd[1]))
-      return subprocess.CompletedProcess(cmd, 0, "", "")
+      if self.agent_hangs:
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=b'{"type": "tool_execution_start"}\n{"cut o')
+      usage = {"type": "message_end", "message": {"usage": {"cost": {"total": self.agent_cost}}}}
+      return subprocess.CompletedProcess(cmd, 0, f"not json\n{json.dumps(usage)}\n", "")
 
     def measure(repo, *_args, **_kwargs):
       if Path(repo) != self.root:
@@ -236,6 +241,25 @@ class LoopMergeTests(unittest.TestCase):
       code = loop.main(["--rounds", str(rounds), "--no-review", "--pr-merge-repo", "o/r", "--auto-push", "fork",
                         "--ledger", str(self.root / "runs" / "l.jsonl")])
     return code, out.getvalue(), starts
+
+  def test_an_agent_that_runs_out_of_time_is_judged_by_what_it_finished(self):
+    self.agent_hangs = True
+    code, out, starts = self._main(rounds=2)
+    self.assertEqual((code, len(starts)), (0, 2), out)
+    self.assertIn("agent stopped after", out)
+    self.assertIn("kept=True", out)
+
+  def test_no_round_is_paid_for_after_the_target_is_saturated(self):
+    self.agent_also = lambda wt: (wt / "a.txt").write_text("improved\n" * 50)
+    _code, out, starts = self._main(rounds=5)
+    self.assertEqual(len(starts), 1, out)
+    self.assertIn("saturated at 10000 bps; the next run takes another target", out)
+
+  def test_the_cost_of_the_agent_counts_towards_the_ceiling(self):
+    self.agent_cost = 0.3  # the ceiling is 0.50
+    _code, out, starts = self._main(rounds=5)
+    self.assertEqual(len(starts), 2, out)
+    self.assertIn("spend $0.6000 >= ceiling $0.50", out)
 
   def test_changes_to_the_checks_are_rejected_however_they_are_hidden(self):
     def write(wt, name):
@@ -274,7 +298,7 @@ class LoopMergeTests(unittest.TestCase):
     check = loop.auto_improve.check_verifier_taint
     for name in ("tools/pit_guard/x", ".github/x", ".githooks/x", ".arcade-attest/new.json", ".alien-harness/x", ".agents/hooks.json",
                  ".gitleaks.toml", ".gitleaksignore", "tools/ruff.toml", ".ruff.toml", "pyproject.toml", ".gitattributes",
-                 "tools/pele_improve_loop.py", "tools/auto_improve.py", "AGENTS.md", ".alien-harness.sexp"):
+                 "tools/pele_improve_loop.py", "tools/auto_improve.py", "tools/pit_mcp.py", "AGENTS.md", ".alien-harness.sexp"):
       with self.subTest(name=name):
         self.assertEqual(check([name]), [f"taint: edited protected file {name}"])
     self.assertEqual(check(["verify.py", "tools/pre_push_gate.py", "tests/test_x.py"]), [])
@@ -437,11 +461,12 @@ class LoopMergeTests(unittest.TestCase):
 
     def reviewer(_cmd, **kwargs):
       sent.append(kwargs["input"])
-      return subprocess.CompletedProcess([], 0, "", "")
+      return subprocess.CompletedProcess([], 0, '{"type": "message_end", "message": {"stopReason": "length"}}\n', "")
     with mock.patch.object(loop.proc_tree, "run", reviewer), \
         mock.patch.object(loop.auto_improve, "_macos_tls_bridge_if_needed", lambda *a: contextlib.nullcontext("")):
-      loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS - 9) + "LAST-LINE", "", "deepseek", "m", "openai", "K")
+      result = loop.run_independent_review(self.wt, "r", ["a"], "+" * (loop.MAX_REVIEW_CHARS - 9) + "LAST-LINE", "", "deepseek", "m", "openai", "K")
     self.assertIn("LAST-LINE", sent[0])
+    self.assertEqual(result, (False, "empty reviewer response (stop reason: length)"))
 
   def test_the_pr_holds_exactly_what_was_checked(self):
     def commit(wt):
