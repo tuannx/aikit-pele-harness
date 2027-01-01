@@ -938,5 +938,89 @@ class PyPitTests(unittest.TestCase):
         self.assertTrue(any("=== SUMMARY ===" in text for text, _ in printed), label)
 
 
+class VitalsMonitorWatchdogTests(unittest.TestCase):
+  """Table-driven regression tests for tools/vitals_monitor.py classify/terminate."""
+
+  PIT_CMD = "python -m unittest tests/test_py_pit.py aikit-pele-harness"
+  HARNESS_CMD = "python alien-harness serve.py aikit-pele-harness"
+
+  def test_classify_runaway_boundary_table(self):
+    import vitals_monitor as vm
+    # (proc, expected_substring or None, label)
+    cases = (
+        # line 115: etime_s >= max_pit_worker_s is inclusive.
+        ({"cmd": self.PIT_CMD, "ppid": 2, "etime_s": 90, "cpu_pct": 1.0},
+         "runaway", "pit worker etime==max_pit_worker_s"),
+        # line 117: cpu >= max_cpu_pct AND etime_s >= max_high_cpu_s are inclusive.
+        ({"cmd": self.PIT_CMD, "ppid": 2, "etime_s": 45, "cpu_pct": 85.0},
+         "high-CPU", "cpu==max_cpu_pct with etime==max_high_cpu_s"),
+        # line 120: BOTH 'alien-harness' and 'aikit-pele-harness' must appear in cmd.
+        ({"cmd": "python aikit-pele-harness serve.py", "ppid": 2, "etime_s": 600, "cpu_pct": 1.0},
+         None, "aikit-pele-harness without alien-harness is not a harness process"),
+        # line 121: etime_s >= max_harness_s is inclusive.
+        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 540, "cpu_pct": 1.0},
+         "stuck", "harness etime==max_harness_s"),
+        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 539, "cpu_pct": 1.0},
+         None, "harness etime below max_harness_s"),
+        # loop controllers are never classified.
+        ({"cmd": "bash run-pele-improve-loop.sh alien-harness aikit-pele-harness",
+          "ppid": 1, "etime_s": 9999, "cpu_pct": 99.0}, None, "loop controller exempt"),
+    )
+    defaults = vm.classify_runaway.__kwdefaults__
+    self.assertEqual(
+        (defaults["max_pit_worker_s"], defaults["max_cpu_pct"],
+         defaults["max_high_cpu_s"], defaults["max_harness_s"]),
+        (90, 85.0, 45, 540),
+        "keyword-only defaults pinned",
+    )
+    for proc, expect, label in cases:
+      got = vm.classify_runaway(proc)
+      if expect is None:
+        self.assertIsNone(got, (label, got))
+      else:
+        self.assertIsNotNone(got, label)
+        self.assertIn(expect, got, label)
+
+  def test_terminate_process_signal_routing_table(self):
+    import signal as sig_mod
+    from unittest import mock
+    import vitals_monitor as vm
+    own_pgrp = os.getpgrp()
+    foreign_pg = max(own_pgrp + 1, 2)
+    # (pgid, pass_dry_run, dry_run, use_killpg, use_kill, expected_rc, label)
+    cases = (
+        (foreign_pg, True, False, True, False, True,
+         "pgid>1 and != own pgroup routes to killpg"),
+        (1, True, False, False, True, True, "pgid==1 falls back to kill(pid)"),
+        (own_pgrp, True, False, False, True, True, "own pgroup falls back to kill(pid)"),
+        (foreign_pg, True, True, False, False, True, "dry_run signals nothing yet returns True"),
+        (foreign_pg, False, False, True, False, True,
+         "default dry_run is False so signals are sent"),
+    )
+    for pgid, pass_dry, dry_run, use_pg, use_k, exp_rc, label in cases:
+      with mock.patch.object(vm.os, "killpg") as m_pg, \
+          mock.patch.object(vm.os, "kill") as m_k, \
+          mock.patch.object(vm.time, "sleep") as m_sl:
+        rc = (vm.terminate_process(4242, pgid, dry_run=dry_run) if pass_dry
+              else vm.terminate_process(4242, pgid))
+      self.assertIs(rc, exp_rc, label)
+      if use_pg:
+        self.assertEqual([c.args[1] for c in m_pg.call_args_list],
+                         [sig_mod.SIGTERM, sig_mod.SIGKILL], label)
+        self.assertTrue(all(c.args[0] == pgid for c in m_pg.call_args_list), label)
+        m_k.assert_not_called()
+        self.assertEqual(m_sl.call_count, 1, label)
+      elif use_k:
+        self.assertEqual([c.args[1] for c in m_k.call_args_list],
+                         [sig_mod.SIGTERM, sig_mod.SIGKILL], label)
+        self.assertTrue(all(c.args[0] == 4242 for c in m_k.call_args_list), label)
+        m_pg.assert_not_called()
+        self.assertEqual(m_sl.call_count, 1, label)
+      else:
+        m_pg.assert_not_called()
+        m_k.assert_not_called()
+        m_sl.assert_not_called()
+
+
 if __name__ == "__main__":
   unittest.main()
