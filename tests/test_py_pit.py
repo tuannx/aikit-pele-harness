@@ -1103,5 +1103,101 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
         tempfile.tempdir = old_tmp
 
 
+  def test_collect_vitals_defaults_kwargs_and_aggregates(self):
+    """Pins collect_vitals keyword defaults, subprocess capture flags, worktree
+    line counting, the cpu_count() fallback and 1-decimal rounding of the sums."""
+    from types import SimpleNamespace
+    from unittest import mock
+    import vitals_monitor as vm
+    d = vm.collect_vitals.__kwdefaults__
+    self.assertEqual(
+        (d["dry_run"], d["max_pit_worker_s"], d["max_cpu_pct"], d["max_high_cpu_s"]),
+        (False, 90, 85.0, 45), "collect_vitals keyword-only defaults pinned")
+    # pids far from the test's own pid so parse_ps_lines' self-skip cannot apply.
+    p1, p2 = os.getpid() + 100000, os.getpid() + 100001
+    ps_out = "\n".join([
+        "PID PPID PGID %CPU RSS ETIME COMMAND",
+        f" {p1}  2 {p1} 1.25 1024 00:05 /repo/aikit-pele-harness/run_local.py",
+        f" {p2}  2 {p2} 2.32 1536 00:05 /repo/aikit-pele-harness/run_local.py",
+    ])
+    wt_out = "worktree /repo\nHEAD aaa\n\nworktree /repo/wt\nHEAD bbb\n"
+    seen = []
+
+    def fake_run(argv, **kw):
+      seen.append((list(argv), kw))
+      return SimpleNamespace(stdout=ps_out if argv[0] == "ps" else wt_out, returncode=0)
+
+    # (collect_vitals kwargs, os.cpu_count() value, expected dry_run, expected cpu_count)
+    cases = (
+        ({}, 8, False, 8),
+        ({"dry_run": True}, 8, True, 8),
+        ({}, None, False, 1),  # os.cpu_count() may return None -> fall back to 1
+    )
+    for call_kw, cpu_n, exp_dry, exp_cpu in cases:
+      seen.clear()
+      with mock.patch.object(vm.subprocess, "run", side_effect=fake_run), \
+          mock.patch.object(vm, "prune_stale_pit_dirs", return_value=3) as m_prune, \
+          mock.patch.object(vm.os, "cpu_count", return_value=cpu_n), \
+          mock.patch.object(vm.os, "getloadavg", return_value=(1.234, 0.5, 0.25), create=True):
+        snap = vm.collect_vitals(**call_kw)
+      m_prune.assert_called_once_with(dry_run=exp_dry)
+      self.assertIs(snap["dry_run"], exp_dry, call_kw)
+      self.assertEqual(snap["cpu_count"], exp_cpu, call_kw)
+      self.assertEqual(snap["pele_proc_count"], 2, call_kw)
+      self.assertEqual(snap["pele_cpu_pct_total"], 3.6, call_kw)  # 3.57 -> 3.6 (not 4.0)
+      self.assertEqual(snap["pele_rss_mb_total"], 2.5, call_kw)  # 1.0 + 1.5
+      self.assertEqual(snap["worktree_count"], 2, call_kw)
+      self.assertEqual(snap["stale_pit_dirs_pruned"], 3, call_kw)
+      self.assertEqual(snap["killed_runaways"], [], call_kw)
+      self.assertEqual(snap["load_avg"], [1.23, 0.5, 0.25], call_kw)
+      self.assertEqual([c[0][0] for c in seen], ["ps", "git"], call_kw)
+      for (argv, kw), exp_timeout in zip(seen, (15, 10)):
+        self.assertIs(kw.get("capture_output"), True, argv)
+        self.assertIs(kw.get("text"), True, argv)
+        self.assertEqual(kw.get("timeout"), exp_timeout, argv)
+
+  def test_collect_vitals_degrades_on_subprocess_failure_and_kills_runaways(self):
+    """A missing/slow/failing ps or git must degrade to an empty snapshot
+    instead of aborting the watchdog loop; detected runaways are still reported."""
+    import subprocess as sp
+    from types import SimpleNamespace
+    from unittest import mock
+    import vitals_monitor as vm
+    failures = (
+        OSError("ps not found"),
+        sp.TimeoutExpired("ps", 15),
+        sp.SubprocessError("git worktree failed"),
+        [SimpleNamespace(stdout=None, returncode=1)] * 2,
+        [SimpleNamespace(stdout="", returncode=0)] * 2,
+    )
+    for effect in failures:
+      with mock.patch.object(vm.subprocess, "run", side_effect=effect), \
+          mock.patch.object(vm, "prune_stale_pit_dirs", return_value=0), \
+          mock.patch.object(vm.os, "cpu_count", return_value=2):
+        snap = vm.collect_vitals()
+      self.assertEqual(
+          (snap["pele_proc_count"], snap["pele_rss_mb_total"], snap["worktree_count"],
+           snap["killed_runaways"]),
+          (0, 0.0, 0, []), repr(effect))
+
+    rp = os.getpid() + 100002
+    ps_out = "\n".join([
+        "PID PPID PGID %CPU RSS ETIME COMMAND",
+        f" {rp}  1 {rp} 95.0 1024 00:05 python /tmp/py-pit-w-abc/repo/run_local.py",
+    ])
+    with mock.patch.object(
+        vm.subprocess, "run",
+        side_effect=[SimpleNamespace(stdout=ps_out), SimpleNamespace(stdout="worktree /repo\n")]), \
+        mock.patch.object(vm, "prune_stale_pit_dirs", return_value=0), \
+        mock.patch.object(vm, "terminate_process", return_value=True) as m_term, \
+        mock.patch.object(vm.os, "cpu_count", return_value=2):
+      snap = vm.collect_vitals(dry_run=True)
+    m_term.assert_called_once_with(rp, rp, dry_run=True)
+    self.assertEqual(snap["worktree_count"], 1)
+    self.assertEqual(len(snap["killed_runaways"]), 1)
+    self.assertIn("orphan", snap["killed_runaways"][0]["reason"])
+    self.assertIs(snap["killed_runaways"][0]["killed"], True)
+
+
 if __name__ == "__main__":
   unittest.main()
