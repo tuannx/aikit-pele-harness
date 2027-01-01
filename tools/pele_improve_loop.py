@@ -679,8 +679,10 @@ def main(argv=None):
         else:
           print(f"[pele-loop] {pit_target} saturated at 10000 bps (cached) -> auto-switching py_pit target to {next_target}", flush=True)
         pit_target = next_target
-        nxt = measure_worktree(ROOT, False, args.model, tasks, pit_target=pit_target, skip_gate=True)
-        baseline.update({k: v for k, v in nxt.items() if k.startswith("py_pit_")})
+        # The live benchmark does not depend on the target: run it once, with the first one that has a score.
+        live = args.live_bench and not args.dry_run and "live_pele" not in baseline
+        nxt = measure_worktree(ROOT, live, args.model, tasks, pit_target=pit_target, skip_gate=True)
+        baseline.update({k: v for k, v in nxt.items() if k.startswith("py_pit_") or k == "live_pele"})
         if baseline["py_pit_bps"] >= 10000 and baseline.get("py_pit_flaky", 0) == 0:
           pit_cache[pit_target] = next_fp
           _save_pit_cache(pit_cache)
@@ -702,6 +704,7 @@ def main(argv=None):
         "role": "baseline",
         "gate_ok": baseline["gate_ok"],
         "py_pit_target": baseline.get("py_pit_target", "verify.py"),
+        "py_pit_baseline": baseline.get("py_pit_baseline", "PASS"),
         "py_pit_bps": baseline["py_pit_bps"],
         "py_pit_survived": baseline["py_pit_survived"],
         "live_pele": live_base,
@@ -713,7 +716,7 @@ def main(argv=None):
     print(f"[pele-loop] STOPPED before any round: {pit_target}: {_no_score_reason(baseline)}", file=sys.stderr)
     return 1
   if not args.live_bench and baseline["py_pit_bps"] >= 10000:
-    print(f"[pele-loop] ALL PIT targets saturated at 10000 bps (last={pit_target}); skipping offline rounds to save tokens")
+    print(f"[pele-loop] every PIT target with a score is saturated at 10000 bps (last={pit_target}); skipping offline rounds to save tokens")
     return 0
 
   if args.dry_run:

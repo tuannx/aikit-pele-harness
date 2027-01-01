@@ -726,13 +726,24 @@ class PyPitTests(unittest.TestCase):
         self.assertEqual((proc.stdout.strip(), proc.stderr), (expected, ""))
 
   def test_baseline_failure_is_source_text_only_if_the_original_passes_again(self):
-    for last, status in (("SURVIVED", "TESTS_READ_SOURCE_TEXT"), ("KILLED", "BASELINE_FLAKY")):
+    for results, status in (
+        (["SURVIVED", "KILLED", "SURVIVED"], "TESTS_READ_SOURCE_TEXT"),
+        (["SURVIVED", "KILLED", "KILLED"], "BASELINE_FLAKY"),
+        (["SURVIVED", "TIMEOUT"], "BASELINE_FLAKY"),
+        (["SURVIVED", "SURVIVED"], "PASS"),
+    ):
+      texts = []
+
+      def fake(cwd, *_args):
+        texts.append((cwd / "m.py").read_text(encoding="utf-8"))
+        return results[len(texts) - 1]
       with tempfile.TemporaryDirectory() as d, \
-          mock.patch.object(py_pit, "_run_test_cmd", side_effect=["SURVIVED", "KILLED", last]):
+          mock.patch.object(py_pit, "_run_test_cmd", fake):
         repo = Path(d) / "repo"
         repo.mkdir()
-        (repo / "m.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "m.py").write_text("x = 1  # a\n", encoding="utf-8")
         self.assertEqual(py_pit._check_baseline(repo, "m.py", "x = 1  # a\n", "t", 1, 1)[0], status)
+        self.assertEqual(texts, ["x = 1  # a\n", "x = 1\n", "x = 1  # a\n"][:len(results)])
 
   def test_pit_triage_enclosing_func_lineless_node_falls_back_to_line_zero(self):
     import ast
