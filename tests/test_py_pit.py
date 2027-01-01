@@ -753,6 +753,70 @@ class PyPitTests(unittest.TestCase):
       self.assertEqual(rc, 0)
       self.assertEqual(json.loads(mock_out.read_text(encoding="utf-8"))["arms"]["b0"]["tasks"], 1)
 
+  def test_run_paired_bench_main_resume_gating_jobs_and_flush_table(self):
+    # Table-driven kills for the surviving main() mutants in tools/run_paired_bench.py:
+    #   229 boolop And->Or        --resume off must ignore an existing report on disk
+    #   232 boolop Or->And        a non-empty rows list must still be read on --resume
+    #   234 boolop And->Or        rc!=0 / error rows are never carried over
+    #   241 int_const 1->0        --jobs 0 clamps to 1 worker instead of raising
+    #   257 bool_const True->False  per-row progress print flushes
+    #   261 bool_const True->False  summary print flushes
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    def row(arm, task, rc=0, error=None):
+      return {
+          "arm": arm, "task": task, "score": 1.0, "failed": [], "calls": 3,
+          "input_tokens": 1000, "cached_tokens": 500, "cache_pct": 50.0,
+          "output_tokens": 100, "cost_usd": 0.002, "rc": rc, "error": error,
+      }
+
+    def drive(out_path, argv, prev_rows=None):
+      if out_path.exists():
+        out_path.unlink()
+      if prev_rows is not None:
+        out_path.write_text(json.dumps({"rows": prev_rows}), encoding="utf-8")
+      seen, printed = [], []
+
+      def fake_one(arm, task, *rest, **kw):
+        seen.append((arm, task))
+        return row(arm, task)
+
+      def fake_print(*args, **kw):
+        printed.append((" ".join(str(a) for a in args), kw.get("flush")))
+
+      with mock.patch.object(run_paired_bench, "_run_one", side_effect=fake_one), \
+          mock.patch("builtins.print", side_effect=fake_print):
+        rc = run_paired_bench.main(
+            argv + ["--tasks", "beam-mini", "--arms", "b0,v1", "--out", str(out_path)]
+        )
+      return rc, seen, printed
+
+    with tempfile.TemporaryDirectory() as td:
+      out = Path(td) / "report.json"
+      good = row("b0", "beam-mini")
+      # (argv_extra, prev_rows, b0 must re-run?, label)
+      cases = (
+          (["--jobs", "1"], [good], True, "no --resume ignores an existing report"),
+          (["--jobs", "1", "--resume"], [good], False, "--resume reuses the completed pair"),
+          (["--jobs", "1", "--resume"], [row("b0", "beam-mini", rc=1)], True, "rc!=0 rows re-run"),
+          (["--jobs", "1", "--resume"], [row("b0", "beam-mini", rc=0, error="boom")], True,
+           "error rows re-run"),
+          (["--jobs", "1", "--resume"], [row("b1", "beam-mini")], True, "unknown arm ignored"),
+          (["--jobs", "1", "--resume"], None, True, "missing report file is a no-op"),
+          (["--jobs", "0"], None, True, "--jobs 0 clamps to one worker"),
+      )
+      for argv, prev_rows, b0_ran, label in cases:
+        rc, seen, printed = drive(out, argv, prev_rows=prev_rows)
+        self.assertEqual(rc, 0, label)
+        self.assertEqual(("b0", "beam-mini") in seen, b0_ran, label)
+        self.assertIn(("v1", "beam-mini"), seen, label)
+        self.assertTrue(printed, label)
+        self.assertTrue(all(flush is True for _, flush in printed), (label, printed))
+        self.assertTrue(any("[paired]" in text for text, _ in printed), label)
+        self.assertTrue(any("=== SUMMARY ===" in text for text, _ in printed), label)
+
 
 if __name__ == "__main__":
   unittest.main()
