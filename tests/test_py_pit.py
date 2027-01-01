@@ -543,6 +543,78 @@ class PyPitTests(unittest.TestCase):
           "         3: a2 = 2",
       )
 
+  def test_run_paired_bench_run_one_int_and_arith_mutants(self):
+    # Kills surviving mutants in tools/run_paired_bench.py:
+    #   118 int_const 0->1 (size guard), 135 Or->And (cost proxy), 144 Div->Mult
+    #   (cache pct), 145 int_const 0->1 (missing output tokens), 166 Div->Mult
+    #   (mean score), 169 int_const 1->0 (error count).
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    class _Proc:
+      def __init__(self, rc):
+        self.returncode = rc
+        self.stderr = ""
+
+    real_getsize = os.path.getsize
+    seen = {}
+
+    def _run_with(payload, rc=0):
+      def fake_subproc_run(cmd, **kw):
+        raw = cmd[cmd.index("--out") + 1]
+        Path(raw).write_text(json.dumps(payload), encoding="utf-8")
+        seen["out"] = raw  # exact argv string that _run_one later stat()s
+        return _Proc(rc)
+
+      def fake_getsize(path):
+        # Report 1 byte: original `> 0` accepts it, mutant `> 1` drops the payload.
+        if str(path) == seen.get("out"):
+          return 1
+        return real_getsize(path)
+
+      with mock.patch.object(run_paired_bench.subprocess, "run", fake_subproc_run), \
+          mock.patch.object(run_paired_bench.os.path, "getsize", fake_getsize):
+        return run_paired_bench._run_one("v1", "beam-mini", "deepseek-chat", 12, "catalog")
+
+    row = _run_with({
+        "grade": {"score": 1.0, "checks": {"a": True, "b": False}},
+        "tokens": {"input": 400, "cached": 100, "calls": 7, "output": 55},
+    })
+    self.assertEqual(row["score"], 1.0)
+    self.assertEqual(row["rc"], 0)
+    self.assertEqual(row["failed"], ["b"])
+    self.assertEqual(row["calls"], 7)
+    self.assertEqual(row["input_tokens"], 400)
+    self.assertEqual(row["cache_pct"], 25.0)  # 100*100/400, not 100*400*100
+    self.assertEqual(row["output_tokens"], 55)
+    self.assertGreater(row["cost_usd"], 0.0)  # must not collapse to 0.0
+    self.assertIsNone(row["error"])
+
+    # Missing "output" token key defaults to 0, never 1.
+    row2 = _run_with({
+        "grade": {"score": 1.0, "checks": {}},
+        "tokens": {"input": 400, "cached": 100, "calls": 1},
+    })
+    self.assertEqual(row2["output_tokens"], 0)
+    self.assertEqual(row2["cache_pct"], 25.0)
+    self.assertGreater(row2["cost_usd"], 0.0)
+
+    summary = run_paired_bench.summarize_paired(
+        [
+            {"arm": "b0", "task": "t1", "score": 1.0, "calls": 4, "cost_usd": 0.01, "rc": 0},
+            {"arm": "b0", "task": "t2", "score": 0.5, "calls": 2, "cost_usd": 0.01, "error": "boom"},
+            {"arm": "b0", "task": "t3", "score": 1.0, "calls": 3, "cost_usd": 0.02, "rc": 2},
+        ],
+        ("t1", "t2", "t3"),
+    )
+    b0 = summary["arms"]["b0"]
+    self.assertEqual(b0["tasks"], 3)
+    self.assertEqual(b0["mean_score"], 0.8333)  # 2.5/3, not 2.5*3
+    self.assertEqual(b0["errors"], 2)  # one via error, one via rc != 0
+    self.assertEqual(b0["total_calls"], 9)
+    self.assertEqual(b0["total_cost_usd"], 0.04)
+
 
 if __name__ == "__main__":
   unittest.main()
