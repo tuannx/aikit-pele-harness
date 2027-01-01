@@ -1200,7 +1200,8 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
 
   def test_main_creates_nested_out_dir_writes_newline_jsonl_and_prints_flushed(self):
     """Pins tools/vitals_monitor.py main() end-to-end behaviour in one table:
-    nested --out parents are created (parents=True), the JSONL record is
+    nested --out parents are created (parents=True), a second run on the same
+    path is idempotent (exist_ok=True) and appends, the JSONL record is
     json.dumps(snap) terminated by a real "\\n", the summary line reports
     load_avg[0] (not [1]), every print() call is flush=True, each runaway gets
     its own KILLED line, and the process exits 0."""
@@ -1229,25 +1230,29 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
       }
       with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "missing" / "nested" / "vitals.jsonl"  # two absent parents
-        calls = []
-        with mock.patch.object(vm, "collect_vitals", return_value=snap) as m_collect, \
-            mock.patch("builtins.print", lambda *a, **kw: calls.append(("".join(str(x) for x in a), kw))):
-          rc = vm.main(["--dry-run", "--out", str(out), "--max-cpu-pct", "77.5"])
-        self.assertEqual(rc, 0, killed)
-        m_collect.assert_called_once_with(
-            dry_run=True, max_pit_worker_s=90, max_cpu_pct=77.5, max_high_cpu_s=45)
-        raw = out.read_text(encoding="utf-8")
-        self.assertTrue(raw.endswith("\n"), repr(raw))
-        self.assertEqual(_json.loads(raw.splitlines()[-1]), snap)
-        self.assertEqual(len(calls), 1 + exp_extra, calls)
-        for text, kw in calls:
-          self.assertIs(kw.get("flush"), True, text)
-        self.assertIn(f"[vitals] {exp_status} ", calls[0][0], killed)
-        self.assertIn("load=1.23/8 ", calls[0][0], killed)
-        self.assertIn("killed=" + str(len(killed)) + " ", calls[0][0], killed)
-        self.assertIn("cpu=51.5%", calls[0][0], killed)
-        for k, (text, _) in zip(killed, calls[1:]):
-          self.assertIn(f"KILLED pid={k['pid']} pgid={k['pgid']}: {k['reason']}", text)
+        # Rep 1 proves parents=True (nested mkdir); rep 2 on the SAME path proves
+        # exist_ok=True (no FileExistsError) and append-mode JSONL growth.
+        for rep in (1, 2):
+          calls = []
+          with mock.patch.object(vm, "collect_vitals", return_value=snap) as m_collect, \
+              mock.patch("builtins.print", lambda *a, **kw: calls.append(("".join(str(x) for x in a), kw))):
+            rc = vm.main(["--dry-run", "--out", str(out), "--max-cpu-pct", "77.5"])
+          self.assertEqual(rc, 0, killed)
+          m_collect.assert_called_once_with(
+              dry_run=True, max_pit_worker_s=90, max_cpu_pct=77.5, max_high_cpu_s=45)
+          raw = out.read_text(encoding="utf-8")
+          self.assertTrue(raw.endswith("\n"), repr(raw))
+          self.assertEqual(raw.count("\n"), rep, raw)
+          self.assertEqual([_json.loads(ln) for ln in raw.splitlines()], [snap] * rep)
+          self.assertEqual(len(calls), 1 + exp_extra, calls)
+          for text, kw in calls:
+            self.assertIs(kw.get("flush"), True, text)
+          self.assertIn(f"[vitals] {exp_status} ", calls[0][0], killed)
+          self.assertIn("load=1.23/8 ", calls[0][0], killed)
+          self.assertIn("killed=" + str(len(killed)) + " ", calls[0][0], killed)
+          self.assertIn("cpu=51.5%", calls[0][0], killed)
+          for k, (text, _) in zip(killed, calls[1:]):
+            self.assertIn(f"KILLED pid={k['pid']} pgid={k['pgid']}: {k['reason']}", text)
 
 
 if __name__ == "__main__":

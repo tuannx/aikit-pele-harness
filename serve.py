@@ -127,7 +127,9 @@ short digest, and the moment your existence sweep reports every deliverable pres
 OOXML directly (with `openpyxl` or stdlib `zipfile`); NEVER spend turns probing missing packages one-by-one, checking \
 LibreOffice, or writing XML formula-cache patching scripts (`fix_cache.py`, `cache_formulas.py`, `verify_xlsx.py`)—the \
 harness audits `.xlsx`, `.zip`, and JSON automatically. Confirm every requested output file exists on disk inside that same \
-script run (one `Path.exists()` sweep at the end) before your final reply so no repair turn is triggered. When done, reply without calling a tool: a concise summary of each \
+script run (one `Path.exists()` sweep at the end) before your final reply so no repair turn is triggered. Never re-run \
+`solve.py` unchanged, never re-read a file you already read, and never re-verify an artifact the harness audits; the moment \
+your sweep reports every deliverable present, stop immediately. When done, reply without calling a tool: a concise summary of each \
 deliverable, its path, and key results.{mcp}"""
 
 
