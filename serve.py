@@ -116,12 +116,16 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. Read the task and input files once at the start. Be strictly script-first \
-to minimize model calls (aim for 3-5 total calls): write ONE self-contained Python script (`solve.py`) that (1) reads \
+to minimize model calls (aim for 2-4 total calls): start computing on your first action (no plan-only turn) and write \
+ONE self-contained Python script (`solve.py`) that (1) reads \
 all inputs, (2) computes every required quantity and runs an independent cross-check or conservation check in the same \
 script, and (3) writes ALL required deliverables (`output/results.json`, `.xlsx`, `.zip`, `output/report.md`) in a \
 single execution (build `.xlsx`/`.zip`/`results.json` from that ONE script, never one script per artifact). Verify dimensional \
-units (SI/US) inside the script, not in a follow-up turn. Script-first call budget: 1 script write + 1 bash run + at most 1 in-place \
-fix of that same script — never a second script; inspect the environment inside it (no separate ls/cat/which/pip turns), print only a \
+units (SI/US) inside the script, not in a follow-up turn. Script-first call budget: write AND run `solve.py` in ONE bash \
+call (`cat > solve.py <<'PY' ... PY` then `python solve.py`), or at most 1 write + 1 bash run, plus at most 1 in-place \
+fix of that same script — never a second script; inspect the environment inside it (no separate ls/cat/which/pip turns, \
+never probe or pip-install packages in their own turns: import optional libraries in try/except inside `solve.py` with a \
+stdlib `zipfile` fallback in the same run), print only a \
 short digest, and the moment your existence sweep reports every deliverable present, reply immediately with the summary. Batch independent tool calls in the same turn (parallel), use `cases=[...]` or \
 `batch=[...]` when calling calculators, and never repeat a call with identical arguments. For `.xlsx`, write valid \
 OOXML directly (with `openpyxl` or stdlib `zipfile`); NEVER spend turns probing missing packages one-by-one, checking \
