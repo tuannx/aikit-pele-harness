@@ -57,7 +57,9 @@ def parse_ps_lines(lines: list[str]) -> list[dict]:
   out = []
   for raw in lines:
     ln = raw.strip()
-    if not ln or ln.startswith("PID"):
+    if not ln:
+      continue
+    if ln.startswith("PID"):
       continue
     parts = ln.split(None, 6)
     if len(parts) < 7:
@@ -146,15 +148,28 @@ def terminate_process(pid: int, pgid: int, dry_run: bool = False) -> bool:
 
 
 def prune_stale_pit_dirs(max_age_s: int = 1800, dry_run: bool = False) -> int:
-  """Removes stale /tmp/py-pit-w-* directories older than max_age_s."""
+  """Removes stale /tmp/py-pit-w-* directories older than max_age_s.
+
+  Symlinked entries are neither followed nor counted (a world-writable /tmp lets
+  any user plant `py-pit-w-*` symlinks; shutil.rmtree refuses them anyway), and
+  a directory only counts as pruned once it is actually gone.
+  """
   tmp_dir = Path(tempfile.gettempdir())
   now = time.time()
   removed = 0
   for p in tmp_dir.glob("py-pit-w-*"):
     try:
-      if p.is_dir() and (now - p.stat().st_mtime) >= max_age_s:
-        if not dry_run:
-          shutil.rmtree(p, ignore_errors=True)
+      if p.is_symlink():
+        continue
+      if not p.is_dir():
+        continue
+      if (now - p.stat().st_mtime) < max_age_s:
+        continue
+      if dry_run:
+        removed += 1
+        continue
+      shutil.rmtree(p, ignore_errors=True)
+      if not p.exists():
         removed += 1
     except OSError:
       continue
