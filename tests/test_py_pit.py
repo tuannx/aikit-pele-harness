@@ -1021,6 +1021,87 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
         m_k.assert_not_called()
         m_sl.assert_not_called()
 
+  def test_terminate_process_failure_paths_and_sleep_order(self):
+    import signal as sig_mod
+    from unittest import mock
+    import vitals_monitor as vm
+    foreign_pg = max(os.getpgrp() + 1, 2)
+
+    # sleep(0.5) belongs strictly between SIGTERM and SIGKILL (not after SIGKILL).
+    for use_pg in (True, False):
+      events = []
+
+      def record(*args):
+        events.append(("signal", args[-1]))
+
+      def record_sleep(_s):
+        events.append(("sleep", None))
+
+      pgid = foreign_pg if use_pg else 1
+      with mock.patch.object(vm.os, "killpg", side_effect=record) as m_pg, \
+          mock.patch.object(vm.os, "kill", side_effect=record) as m_k, \
+          mock.patch.object(vm.time, "sleep", side_effect=record_sleep):
+        self.assertIs(vm.terminate_process(4242, pgid), True)
+      if use_pg:
+        m_k.assert_not_called()
+      else:
+        m_pg.assert_not_called()
+      self.assertEqual(
+          events,
+          [("signal", sig_mod.SIGTERM), ("sleep", None), ("signal", sig_mod.SIGKILL)],
+          f"SIGTERM -> sleep -> SIGKILL order (use_pg={use_pg})")
+
+    # ProcessLookupError means the worker already exited -> True, no fallback/sleep.
+    with mock.patch.object(vm.os, "killpg", side_effect=ProcessLookupError) as m_pg, \
+        mock.patch.object(vm.os, "kill") as m_k, \
+        mock.patch.object(vm.time, "sleep") as m_sl:
+      self.assertIs(vm.terminate_process(4242, foreign_pg), True)
+    self.assertEqual(m_pg.call_count, 1)
+    m_k.assert_not_called()
+    m_sl.assert_not_called()
+
+    # PermissionError on the group falls back to kill(pid); if that fallback
+    # also fails the kill did NOT succeed -> False and no sleep.
+    for err in (PermissionError, ProcessLookupError):
+      with mock.patch.object(vm.os, "killpg", side_effect=PermissionError) as m_pg, \
+          mock.patch.object(vm.os, "kill", side_effect=err) as m_k, \
+          mock.patch.object(vm.time, "sleep") as m_sl:
+        self.assertIs(vm.terminate_process(4242, foreign_pg), False, err.__name__)
+      self.assertEqual(m_pg.call_count, 1)
+      self.assertEqual(m_k.call_count, 1)
+      m_sl.assert_not_called()
+
+  def test_prune_stale_pit_dirs_defaults_boundary_and_rmtree_flags(self):
+    from unittest import mock
+    import vitals_monitor as vm
+    now = 1_800_000_000.0
+    old_tmp = tempfile.tempdir
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      stale = td_p / "py-pit-w-stale"
+      exact = td_p / "py-pit-w-exact"
+      for d in (stale, exact):
+        d.mkdir()
+      # exactly max_age_s old is still stale: only age < max_age_s is skipped.
+      os.utime(stale, (now - 7200, now - 7200))
+      os.utime(exact, (now - 1800, now - 1800))
+      try:
+        tempfile.tempdir = td
+        with mock.patch.object(vm.time, "time", return_value=now), \
+            mock.patch.object(vm.shutil, "rmtree",
+                              wraps=vm.shutil.rmtree) as m_rm:
+          # default dry_run is False: stale dirs are really removed.
+          n = vm.prune_stale_pit_dirs(max_age_s=1800)
+        self.assertEqual(n, 2)
+        self.assertFalse(stale.exists())
+        self.assertFalse(exact.exists())
+        self.assertEqual(m_rm.call_count, 2)
+        self.assertTrue(
+            all(c.kwargs.get("ignore_errors") is True for c in m_rm.call_args_list),
+            "rmtree must be called with ignore_errors=True")
+      finally:
+        tempfile.tempdir = old_tmp
+
 
 if __name__ == "__main__":
   unittest.main()
