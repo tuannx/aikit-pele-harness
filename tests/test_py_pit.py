@@ -53,6 +53,63 @@ class PyPitTests(unittest.TestCase):
       md = py_pit.format_markdown(report)
       self.assertIn("10000 bps", md)
 
+  def test_py_pit_worker_copy_session_and_blocked_report_edges(self):
+    """Adversarial-audit regression table pinning the fail-closed worker contract:
+    - _copy_repo_for_worker must copy into an ALREADY-EXISTING dest (dirs_exist_ok=True)
+      and still honour the ignore patterns (no .git),
+    - _run_test_cmd must start a NEW SESSION (own pid == sid == pgid) so kill_tree can
+      never signal the harness' own process group,
+    - run_mutation_suite must always execute >= 1 baseline run (k_runs=0 is clamped to 1,
+      never an empty baseline_runs list that trivially passes),
+    - the blocked report must echo the default K=1 and report zero killed/timeout."""
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      # (1) idempotent copy into an existing destination directory
+      src = td_p / "src"
+      (src / "sub").mkdir(parents=True)
+      (src / "sub" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+      (src / ".git").mkdir()
+      (src / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+      dest = td_p / "dest"
+      dest.mkdir()
+      py_pit._copy_repo_for_worker(src, dest)
+      py_pit._copy_repo_for_worker(src, dest)
+      self.assertTrue((dest / "sub" / "mod.py").is_file())
+      self.assertFalse((dest / ".git").exists())
+
+      # (2) _run_test_cmd isolates the child in its own session/process group
+      sess = td_p / "sess.txt"
+      script = (
+          "import os; "
+          f"open({str(sess)!r}, 'w').write('%d %d %d' % (os.getpid(), os.getsid(0), os.getpgrp()))"
+      )
+      self.assertEqual(py_pit._run_test_cmd(td_p, f'{sys.executable} -c "{script}"', 30.0), "SURVIVED")
+      pid, sid, pgid = (int(tok) for tok in sess.read_text(encoding="utf-8").split())
+      self.assertEqual((sid, pgid), (pid, pid))
+      self.assertNotEqual(sid, os.getsid(0))
+
+      # (3) blocked report: baseline always runs (k_runs=0 clamps to 1), K echoed, zeros exact
+      pit_repo = td_p / "pitrepo"
+      pit_repo.mkdir()
+      (pit_repo / "calc.py").write_text("def f(x):\n  return x + 1\n", encoding="utf-8")
+      failing = f'{sys.executable} -c "import sys; sys.exit(1)"'
+      for k_runs in (None, 0):
+        kwargs = {} if k_runs is None else {"k_runs": k_runs}
+        rep = py_pit.run_mutation_suite(
+            repo_root=pit_repo, target_rel="calc.py", test_cmd=failing, jobs=1, timeout_sec=15.0, **kwargs
+        )
+        self.assertEqual(rep["verdict"], "block", k_runs)
+        self.assertEqual(rep["baseline_status"], "BASELINE_FLAKY", k_runs)
+        self.assertEqual(rep["baseline_runs"], ["KILLED"], k_runs)
+        self.assertEqual(rep["killed"], 0, k_runs)
+        self.assertEqual(rep["timeout"], 0, k_runs)
+        self.assertEqual(rep["flaky"], 0, k_runs)
+        self.assertEqual(rep["score_bps"], 0, k_runs)
+        self.assertGreater(rep["total"], 0, k_runs)
+        self.assertEqual(rep["survived"], rep["total"], k_runs)
+        self.assertEqual(rep["k_runs"], 1 if k_runs is None else 0, k_runs)
+        self.assertIn("K=", py_pit.format_markdown(rep), k_runs)
+
   def test_timeout_kills_entire_process_group(self):
     import os
     import time

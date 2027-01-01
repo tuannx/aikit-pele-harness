@@ -237,13 +237,17 @@ def run_mutation_suite(
         "verdict": "block",
         "baseline_status": baseline_status,
         "baseline_runs": baseline_runs,
+        "k_runs": k_runs,
         "total": len(mutants),
         "killed": 0,
         "timeout": 0,
         "survived": len(mutants),
         "flaky": 0,
         "score_bps": 0,
+        "score_pct": 0.0,
         "elapsed_s": round(time.monotonic() - started, 3),
+        "survivors": [],
+        "flaky_mutants": [],
         "mutants": [],
     }
 
