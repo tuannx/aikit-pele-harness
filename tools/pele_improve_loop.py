@@ -903,7 +903,7 @@ def main(argv=None):
       measured = _git("rev-parse", current_ref).stdout
 
     role = ROLES[(r_idx - 1) % len(ROLES)]
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-%f")  # two short runs can start in one second
     branch = f"improve/loop-r{r_idx}-{ts}"
     wt_dir = ROOT / ".alien-worktrees" / f"loop-r{r_idx}-{ts}"
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
