@@ -28,7 +28,9 @@ A round took about 3 times as long and cost about twice as much. The tool also t
 time is up, because an agent that is stopped in the middle leaves unfinished edits behind.
 
 The tool runs the agent's tests before its changes are recorded. On macOS it therefore runs in a sandbox: it can
-write only to one temporary folder of the round, has no network except localhost, and cannot read the API key, `gh` or SSH folders.
+write only to one temporary folder of the round, has no network except localhost, cannot signal other processes, and
+cannot read the folders with the API key, `gh` or SSH logins. That stops accidents and simple tricks, not code that looks
+for a way out.
 
 Since that trial the output limit in the loop is 64,000 tokens per answer (DeepSeek allows 393,216). alien-harness
 reads at most 16 MiB of a streamed answer, about 53,000 tokens, so the macOS bridge in `tools/auto_improve.py` also

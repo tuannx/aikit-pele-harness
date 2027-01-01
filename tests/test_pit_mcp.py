@@ -48,6 +48,28 @@ class PitMcpTests(unittest.TestCase):
     self._tests(F + G)
     self.assertEqual(check.run()["still_missed"], 0)
 
+  def test_checking_everything_again_goes_on_where_it_stopped(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self._tests(F + G)
+    real, asked = py_pit.run_mutation_suite, []
+
+    def suite(*args, only, deadline, **kwargs):
+      asked.append(only and len(only))
+      return real(*args, only=only, deadline=0 if len(asked) == 2 else None, **kwargs)  # no time for the check of everything
+    with mock.patch.object(pit_mcp.py_pit, "run_mutation_suite", suite):
+      self.assertEqual(check.run()["not_checked_in_time"], 2)
+      self.assertEqual(check.run()["not_checked_in_time"], 0)
+      self.assertEqual(asked, [2, None, 2])
+
+  def test_without_time_to_check_everything_again_it_says_so(self):
+    check = pit_mcp.SurvivorCheck(self.config)
+    self._tests(F + G)
+    real = py_pit.run_mutation_suite
+    with mock.patch.object(pit_mcp, "CALL_BUDGET_S", 0), \
+        mock.patch.object(pit_mcp.py_pit, "run_mutation_suite", lambda *a, deadline, **k: real(*a, **k)):
+      self.assertIn("Call again", check.run()["note"])
+    self.assertNotIn("note", check.run())
+
   def test_a_changed_module_is_checked_from_the_start(self):
     check = pit_mcp.SurvivorCheck(self.config)
     self._tests(F + G)
@@ -122,16 +144,30 @@ class PitMcpTests(unittest.TestCase):
     cmd = auto_improve.build_alien_harness_live_cmd("ah", self.repo, "db", "p", "m", "", "", "K", args)
     self.assertEqual([c.split("=")[0] for c in cmd if c.startswith(("py-pit=", "pele-calc=", "pit-flaky="))], ["py-pit"])
 
+  @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is part of macOS")
+  def test_the_sandbox_lets_a_test_that_hangs_be_killed_with_its_children(self):
+    with tempfile.TemporaryDirectory() as d:
+      prefix = loop._feedback_sandbox_cmd(d).split()
+      pid_file = Path(d).resolve() / "tmp" / "pid"
+      hang = (f"import subprocess, time; p = subprocess.Popen(['sleep', '60'], start_new_session=True); "
+              f"open({str(pid_file)!r}, 'w').write(str(p.pid)); time.sleep(60)")
+      script = (f"import sys, shlex; sys.path.insert(0, {str(loop.ROOT / 'tools')!r}); import py_pit, pathlib; "
+                f"print(py_pit._run_test_cmd(pathlib.Path('.'), shlex.join([sys.executable, '-c', {hang!r}]), 5))")
+      result = subprocess.run([*prefix, sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+      self.assertEqual((result.stdout, result.stderr), ("TIMEOUT\n", ""))
+      alive = subprocess.run(["ps", "-o", "stat=", "-p", pid_file.read_text()], capture_output=True, text=True).stdout.strip()
+      self.assertIn(alive[:1], ("", "Z"))
 
   @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is part of macOS")
-  def test_the_tests_it_runs_cannot_leave_anything_behind(self):
+  def test_the_tests_it_runs_cannot_write_connect_or_kill_outside(self):
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
       (Path(outside) / "readable").write_text("x")
-      self._tests(f"""{F}{G}    import pathlib, socket
+      self._tests(f"""{F}{G}    import os, pathlib, socket, subprocess
     self.assertEqual(pathlib.Path({outside!r}, "readable").read_text(), "x")
     pathlib.Path("here").write_text("x")
     for blocked in (lambda: pathlib.Path({outside!r}, "left").write_text("x"),
-                    lambda: socket.create_connection(("192.0.2.1", 9), timeout=5)):
+                    lambda: socket.create_connection(("192.0.2.1", 9), timeout=5), lambda: os.kill({os.getpid()}, 0),
+                    lambda: subprocess.run(["/usr/bin/security", "help"]), lambda: subprocess.run(["/bin/launchctl", "help"])):
       with self.assertRaises(PermissionError):
         blocked()
     with socket.create_server(("127.0.0.1", 0)) as s, socket.create_connection(s.getsockname()):

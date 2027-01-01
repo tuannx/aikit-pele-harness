@@ -108,12 +108,19 @@ def _max_mutants(target_rel: str) -> int:
   return 0 if target_rel == "verify.py" else 120
 
 
-# The agent's tests run here before its changes are recorded, so they must not leave anything behind.
+# The agent's tests run here before its changes are recorded, so they must not leave anything behind. This stops
+# accidents and simple tricks; it is not a wall against code that looks for a way out. proc_tree.py needs `ps`, which
+# is setuid and therefore cannot start inside a sandbox.
 FEEDBACK_SANDBOX = """(version 1)
 (allow default)
 (deny file-write*)
 (allow file-write* (subpath "{tmp}") (subpath "/dev"))
 (deny file-read* {secrets})
+(deny signal)
+(allow signal (target same-sandbox))
+(allow process-exec (literal "/bin/ps") (with no-sandbox))
+(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/usr/bin/security"))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
 (deny network*)
 (allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
@@ -872,7 +879,7 @@ def main(argv=None):
     try:
       prompt = build_hypothesis_prompt(role, r_idx, baseline, failed_notes)
       with tempfile.TemporaryDirectory(prefix="pele-loop-db-") as db, \
-          tempfile.TemporaryDirectory(prefix="pele-loop-mcp-") as mcp_dir, \
+          tempfile.TemporaryDirectory(prefix="pele-loop-mcp-", ignore_cleanup_errors=True) as mcp_dir, \
           auto_improve._macos_tls_bridge_if_needed(args.provider, "", AGENT_MAX_OUTPUT_TOKENS) as eff_base:
         cmd = auto_improve.build_alien_harness_live_cmd(
             auto_improve._alien_harness_bin(), wt_dir, db,

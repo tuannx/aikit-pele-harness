@@ -37,6 +37,10 @@ class SurvivorCheck:
     self.stop_at = time.monotonic() + config["work_s"]  # the agent is killed some time after this
     self.source = self._read()
     self.alive = {py_pit.site_key(s) for s in config["survivors"]}
+    self.all_checked_with = None  # the tests for which everything outside `alive` is known to be caught
+
+  def _test_files(self) -> list[bytes]:
+    return [(self.worktree / word).read_bytes() for word in self.test_cmd.split() if (self.worktree / word).is_file()]
 
   def _read(self) -> str:
     return (self.worktree / self.target).read_text(encoding="utf-8")
@@ -53,22 +57,31 @@ class SurvivorCheck:
   def _check(self, deadline: float) -> dict:
     source = self._read()
     if source != self.source:  # the agent changed the module: the old positions mean nothing
-      self.source, self.alive = source, None
+      self.source, self.alive, self.all_checked_with = source, set(), None
+
     def suite(only):
       return py_pit.run_mutation_suite(
           self.worktree, self.target, self.test_cmd, jobs=JOBS, timeout_sec=20.0, max_mutants=self.max_mutants,
           only=only, deadline=deadline)
+    tests = self._test_files()
+    everything = not self.alive
     rep = suite(self.alive or None)
-    if self.alive and rep["baseline_status"] == "PASS" and not (rep["survivors"] or rep["flaky_mutants"] or rep["unchecked"]):
+    clean = rep["baseline_status"] == "PASS" and not (rep["survivors"] or rep["flaky_mutants"] or rep["unchecked"])
+    if clean and not everything and self.all_checked_with != tests and time.monotonic() < deadline:
+      everything = True
       rep = suite(None)  # an edit may have removed what caught the others
     if rep["baseline_status"] == "TESTS_READ_SOURCE_TEXT":
       return {"error": "a test reads the source text of the module; test its behaviour instead", "where": rep["source_readers"]}
     if rep["baseline_status"] != "PASS":
       return {"error": "the tests fail or time out on the correct code; fix them first"}
+    if everything:
+      self.all_checked_with = tests
     missed = rep["survivors"] + rep["flaky_mutants"]
     self.alive = {py_pit.site_key(r) for r in missed + rep["unchecked"]}
     lines = source.split("\n")
-    return {
+    out = {} if missed or self.alive or self.all_checked_with == tests else {
+        "note": "Call again: there was no time to check the mutants caught earlier again."}
+    return out | {
         "still_missed": len(missed),
         "not_checked_in_time": len(rep["unchecked"]),
         "mutants": [f"L{r['line']}:{r['col']} {r['kind']} {r['description']} | {lines[r['line'] - 1].strip()[:140]}"
