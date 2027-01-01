@@ -156,6 +156,66 @@ class PyPitTests(unittest.TestCase):
     }])
     self.assertNotIn(me, [r["pid"] for r in rows])
 
+  def test_vitals_monitor_classify_runaway_mutant_killers(self):
+    """Table-driven killers pinning classify_runaway defaults, guard precedence,
+    conjunction scope and the >= runaway boundary."""
+    import vitals_monitor  # noqa: E402
+    cr = vitals_monitor.classify_runaway
+    # Missing ppid defaults to 0, and missing etime_s defaults to 0 (never 1):
+    # a healthy py-pit child must not be misread as an orphan/runaway.
+    self.assertIsNone(cr({"cmd": "python /tmp/py-pit-w-abc/repo/run_local.py",
+                          "ppid": 2, "etime_s": 5, "cpu_pct": 0.0}))
+    self.assertIsNone(cr({"cmd": "python /tmp/py-pit-w-abc/repo/run_local.py",
+                          "etime_s": 5, "cpu_pct": 0.0}))
+    self.assertIsNone(cr({"cmd": "python /tmp/py-pit-w-abc/repo/run_local.py",
+                          "ppid": 2, "cpu_pct": 0.0},
+                         max_pit_worker_s=1, max_cpu_pct=99.0, max_high_cpu_s=0))
+    # Loop-controller guard needs EITHER name and outranks every other branch.
+    for ctrl in ("run-pele-improve-loop.sh", "pele_improve_loop.py"):
+      self.assertIsNone(cr({"pid": 1, "ppid": 1, "pgid": 1, "cpu_pct": 99.0, "etime_s": 9999,
+                            "cmd": f"/repo/tools/{ctrl} py-pit-w-abc"}, max_harness_s=1))
+    # py-pit/unittest match needs the conjunction, not either substring alone.
+    self.assertIsNone(cr({"ppid": 1, "cpu_pct": 99.0, "etime_s": 9999,
+                          "cmd": "python -m unittest tests/test_x.py"}))
+    self.assertIsNone(cr({"ppid": 1, "cpu_pct": 99.0, "etime_s": 9999,
+                          "cmd": "/repo/aikit-pele-harness/run_local.py"}))
+    # etime_s == max_pit_worker_s is already runaway (>= boundary, not >).
+    base = {"ppid": 2, "cpu_pct": 0.0, "cmd": "python /tmp/py-pit-w-abc/repo/run_local.py"}
+    self.assertIsNone(cr({**base, "etime_s": 89}))
+    why = cr({**base, "etime_s": 90})
+    self.assertIsNotNone(why)
+    self.assertIn("runaway", why)
+
+  def test_vitals_monitor_prune_stale_pit_dirs_edge_cases(self):
+    """Symlinked py-pit-w-* entries are never followed/counted and a dir only
+    counts as pruned once it is really gone."""
+    import time
+    import vitals_monitor  # noqa: E402
+    old_tmp = tempfile.tempdir
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      stale = td_p / "py-pit-w-stale"
+      fresh = td_p / "py-pit-w-fresh"
+      target = td_p / "target"
+      link = td_p / "py-pit-w-link"
+      for d in (stale, fresh, target):
+        d.mkdir()
+      old = time.time() - 7200
+      os.utime(stale, (old, old))
+      os.utime(target, (old, old))
+      os.symlink(str(target), str(link))
+      try:
+        tempfile.tempdir = td
+        self.assertEqual(vitals_monitor.prune_stale_pit_dirs(max_age_s=1800, dry_run=True), 1)
+        self.assertTrue(stale.is_dir() and target.is_dir())
+        self.assertEqual(vitals_monitor.prune_stale_pit_dirs(max_age_s=1800, dry_run=False), 1)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.is_dir())
+        self.assertTrue(target.is_dir())
+        self.assertTrue(link.is_symlink())
+      finally:
+        tempfile.tempdir = old_tmp
+
   def test_pele_deliverables_pit_triage_and_paired_summary(self):
     import zipfile
     import pele_deliverables  # noqa: E402
