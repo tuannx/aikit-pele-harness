@@ -1198,6 +1198,57 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
     self.assertIn("orphan", snap["killed_runaways"][0]["reason"])
     self.assertIs(snap["killed_runaways"][0]["killed"], True)
 
+  def test_main_creates_nested_out_dir_writes_newline_jsonl_and_prints_flushed(self):
+    """Pins tools/vitals_monitor.py main() end-to-end behaviour in one table:
+    nested --out parents are created (parents=True), the JSONL record is
+    json.dumps(snap) terminated by a real "\\n", the summary line reports
+    load_avg[0] (not [1]), every print() call is flush=True, each runaway gets
+    its own KILLED line, and the process exits 0."""
+    import json as _json
+    from unittest import mock
+    import vitals_monitor as vm
+
+    runaway = {"pid": 4242, "pgid": 4200, "reason": "orphan pit worker", "killed": True, "cmd": "x"}
+    # (killed_runaways, expected status token, expected extra print lines)
+    cases = (
+        ([], "OK", 0),
+        ([runaway, dict(runaway, pid=4343, pgid=4300, reason="high cpu")], "ALERT_KILLED", 2),
+    )
+    for killed, exp_status, exp_extra in cases:
+      snap = {
+          "timestamp": "2026-01-01T00:00:00+00:00",
+          "load_avg": [1.23, 4.56, 7.89],  # distinct so index [1] is detectable
+          "cpu_count": 8,
+          "pele_proc_count": 2,
+          "pele_cpu_pct_total": 51.5,
+          "pele_rss_mb_total": 2048.0,
+          "worktree_count": 3,
+          "stale_pit_dirs_pruned": 4,
+          "killed_runaways": list(killed),
+          "dry_run": True,
+      }
+      with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "missing" / "nested" / "vitals.jsonl"  # two absent parents
+        calls = []
+        with mock.patch.object(vm, "collect_vitals", return_value=snap) as m_collect, \
+            mock.patch("builtins.print", lambda *a, **kw: calls.append(("".join(str(x) for x in a), kw))):
+          rc = vm.main(["--dry-run", "--out", str(out), "--max-cpu-pct", "77.5"])
+        self.assertEqual(rc, 0, killed)
+        m_collect.assert_called_once_with(
+            dry_run=True, max_pit_worker_s=90, max_cpu_pct=77.5, max_high_cpu_s=45)
+        raw = out.read_text(encoding="utf-8")
+        self.assertTrue(raw.endswith("\n"), repr(raw))
+        self.assertEqual(_json.loads(raw.splitlines()[-1]), snap)
+        self.assertEqual(len(calls), 1 + exp_extra, calls)
+        for text, kw in calls:
+          self.assertIs(kw.get("flush"), True, text)
+        self.assertIn(f"[vitals] {exp_status} ", calls[0][0], killed)
+        self.assertIn("load=1.23/8 ", calls[0][0], killed)
+        self.assertIn("killed=" + str(len(killed)) + " ", calls[0][0], killed)
+        self.assertIn("cpu=51.5%", calls[0][0], killed)
+        for k, (text, _) in zip(killed, calls[1:]):
+          self.assertIn(f"KILLED pid={k['pid']} pgid={k['pgid']}: {k['reason']}", text)
+
 
 if __name__ == "__main__":
   unittest.main()
