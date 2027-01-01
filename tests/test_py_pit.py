@@ -595,6 +595,33 @@ class PyPitTests(unittest.TestCase):
         [("binop", "Add->Sub"), ("int_const", "1->0")],
     )
 
+  def test_collect_mutant_sites_filter_boolop_boolconst_intcap_and_ids_table(self):
+    # One table pins every surviving _collect_mutant_sites/_visit mutant:
+    # line 101 `line in lines_filter` -> NotIn, line 111 boolop `in` -> NotIn,
+    # line 119 dropped `not` on bool consts, line 120 int gate `and` -> `or`,
+    # line 126 `max_mutants > 0` -> `> 1`, line 129 1-based enumerate start.
+    cases = (
+        ("lines_filter", "def f(x):\n  y = x + 1\n  return x or y\n",
+         {"lines_filter": {2}},
+         [(1, "binop", 2, "Add->Sub"), (2, "int_const", 2, "1->0")]),
+        ("boolop_and", "def f(a, b):\n  return a and b\n", {},
+         [(1, "boolop", 2, "And->Or")]),
+        ("bool_const", "def f():\n  return True\n", {},
+         [(1, "bool_const", 2, "True->False")]),
+        ("int_outside_0_1", "def f():\n  return 2\n", {}, []),
+        ("max_mutants_one", "def f(x):\n  return x + 1\n", {"max_mutants": 1},
+         [(1, "binop", 2, "Add->Sub")]),
+    )
+    for label, source, kwargs, expected in cases:
+      with self.subTest(case=label):
+        mutants = py_pit._collect_mutant_sites(source, **kwargs)
+        self.assertEqual(
+            [(m.mutant_id, m.kind, m.line, m.description) for m in mutants],
+            expected,
+        )
+        if label == "bool_const":
+          self.assertIn("return False", mutants[0].mutated_source)
+
   def test_tests_that_read_source_text_get_no_score(self):
     with tempfile.TemporaryDirectory() as d:
       repo = Path(d)
