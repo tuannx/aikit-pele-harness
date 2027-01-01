@@ -93,7 +93,7 @@ AUTO_PIT_CASCADE = (
 )
 AGENT_TIMEOUT_S = 900
 AGENT_WORK_S = 540  # after this, the feedback tool tells the agent to clean up and finish
-TIMED_OUT_COST_USD = 0.10  # alien-harness reports the cost only at the end; no finished round cost more
+TIMED_OUT_COST_USD = 0.40  # alien-harness reports the cost only at the end; 900 s are enough for about 5 of the longest answers
 AGENT_MAX_OUTPUT_TOKENS = 64_000
 REVIEW_TIMEOUT_S = 400  # 64,000 tokens take about 3 minutes
 PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
@@ -107,6 +107,30 @@ def _max_mutants(target_rel: str) -> int:
   return 0 if target_rel == "verify.py" else 120
 
 
+# The agent's tests run here before its changes are recorded, so they must not leave anything behind.
+FEEDBACK_SANDBOX = """(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath "{tmp}") (subpath "/dev"))
+(deny file-read* {secrets})
+(deny network*)
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+"""
+
+
+def _feedback_sandbox_cmd(config_dir: str) -> str:
+  """Prefix that keeps pit_mcp.py and the tests it runs in one temporary folder and off the network (macOS only)."""
+  if sys.platform != "darwin":
+    return ""
+  profile = Path(config_dir) / "pit_mcp.sb"
+  tmp = Path(config_dir).resolve() / "tmp"
+  tmp.mkdir()
+  secrets = " ".join(f'(subpath "{Path.home() / d}")' for d in (".config/aikit-pele", ".config/gh", ".ssh"))
+  profile.write_text(FEEDBACK_SANDBOX.format(tmp=tmp, secrets=secrets), encoding="utf-8")
+  return f"/usr/bin/env TMPDIR={tmp} /usr/bin/sandbox-exec -f {profile} "
+
+
 def _feedback_mcp_args(config_dir: str, wt_dir: Path, baseline: dict) -> list[str]:
   """Attaches pit_mcp.py, so that the agent can see which mutants its tests still miss."""
   target = baseline["py_pit_target"]
@@ -118,7 +142,7 @@ def _feedback_mcp_args(config_dir: str, wt_dir: Path, baseline: dict) -> list[st
   }), encoding="utf-8")
   return [
       "--mcp-timeout-ms", str(pit_mcp.CALL_TIMEOUT_MS), "--mcp-env", "PATH", "--mcp-env", "HOME",
-      "--mcp-stdio", f"py-pit={auto_improve._python_bin()} {ROOT / 'tools' / 'pit_mcp.py'} {config}",
+      "--mcp-stdio", f"py-pit={_feedback_sandbox_cmd(config_dir)}{auto_improve._python_bin()} {ROOT / 'tools' / 'pit_mcp.py'} {config}",
   ]
 
 

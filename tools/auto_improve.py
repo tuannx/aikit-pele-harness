@@ -514,7 +514,8 @@ def _raise_output_limit(body: bytes, max_output_tokens: int) -> bytes:
     data = json.loads(body)
   except ValueError:
     return body
-  if not isinstance(data, dict) or not 0 < data.get("max_tokens", 0) < max_output_tokens:
+  limit = data.get("max_tokens") if isinstance(data, dict) else None
+  if not isinstance(limit, int) or not 0 < limit < max_output_tokens:
     return body
   return json.dumps({**data, "max_tokens": max_output_tokens}).encode("utf-8")
 

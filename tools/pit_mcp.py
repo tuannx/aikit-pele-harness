@@ -5,7 +5,7 @@
 
 One tool, `surviving_mutants`, runs the tests of the agent's worktree with the same scorer that
 judges the round. The first call checks the mutants that survived the baseline, later calls only
-those that are still alive. pele_improve_loop.py starts it from its own checkout, so the agent's
+those that are still alive, and all of them again once none is left. pele_improve_loop.py starts it from its own checkout, so the agent's
 changes to the worktree cannot change the scorer. Python stdlib only.
 
 Usage: pit_mcp.py CONFIG.json, with the keys worktree, target, test_cmd, max_mutants, survivors, work_s.
@@ -54,16 +54,20 @@ class SurvivorCheck:
     source = self._read()
     if source != self.source:  # the agent changed the module: the old positions mean nothing
       self.source, self.alive = source, None
-    rep = py_pit.run_mutation_suite(
-        self.worktree, self.target, self.test_cmd, jobs=JOBS, timeout_sec=20.0, max_mutants=self.max_mutants,
-        only=self.alive, deadline=deadline)
+    def suite(only):
+      return py_pit.run_mutation_suite(
+          self.worktree, self.target, self.test_cmd, jobs=JOBS, timeout_sec=20.0, max_mutants=self.max_mutants,
+          only=only, deadline=deadline)
+    rep = suite(self.alive or None)
+    if self.alive and rep["baseline_status"] == "PASS" and not (rep["survivors"] or rep["flaky_mutants"] or rep["unchecked"]):
+      rep = suite(None)  # an edit may have removed what caught the others
     if rep["baseline_status"] == "TESTS_READ_SOURCE_TEXT":
       return {"error": "a test reads the source text of the module; test its behaviour instead", "where": rep["source_readers"]}
     if rep["baseline_status"] != "PASS":
       return {"error": "the tests fail or time out on the correct code; fix them first"}
     missed = rep["survivors"] + rep["flaky_mutants"]
     self.alive = {py_pit.site_key(r) for r in missed + rep["unchecked"]}
-    lines = source.splitlines()
+    lines = source.split("\n")
     return {
         "still_missed": len(missed),
         "not_checked_in_time": len(rep["unchecked"]),
@@ -83,13 +87,13 @@ class SurvivorCheck:
       result = {"tools": [{
           "name": "surviving_mutants",
           "description": f"Runs the current tests against each fault (mutant) in {self.target} that they have missed so far, "
-                         "and returns the ones still missed, with line and code. Call it after each edit of the tests.",
+                         "and returns the ones still missed, with line and code. Once none is left, it checks all of them again. Call it after each edit of the tests.",
           "inputSchema": {"type": "object", "properties": {}},
       }]}
     elif method == "tools/call" and (msg.get("params") or {}).get("name") == "surviving_mutants":
       try:
         out = self.run()
-      except (OSError, SyntaxError, ValueError) as exc:  # a broken edit: tell the agent, keep serving
+      except Exception as exc:  # most likely a broken edit: tell the agent, keep serving
         out = {"error": f"{type(exc).__name__}: {exc}"}
       result = {"content": [{"type": "text", "text": json.dumps(out)}], "isError": "error" in out}
     else:

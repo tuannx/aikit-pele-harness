@@ -36,14 +36,16 @@ class PitMcpTests(unittest.TestCase):
   def _tests(self, body):
     (self.repo / "test_calc.py").write_text(HEAD + body, encoding="utf-8")
 
-  def test_each_call_checks_only_what_is_still_missed(self):
+  def test_each_call_checks_what_is_still_missed_and_at_the_end_everything(self):
     check = pit_mcp.SurvivorCheck(self.config)
     self.assertEqual(len(check.alive), 2)
     self._tests(F)
     out = check.run()
     self.assertEqual((out["still_missed"], out["not_checked_in_time"]), (1, 0))
     self.assertEqual(out["mutants"], ["L6:9 binop Mult->Div | return x * 5"])
-    self._tests(G)  # f is not tested any more, but its mutant was already caught
+    self._tests(G)  # the last one is caught, but f is not tested any more
+    self.assertEqual(check.run()["mutants"], ["L2:9 binop Add->Sub | return x + 5"])
+    self._tests(F + G)
     self.assertEqual(check.run()["still_missed"], 0)
 
   def test_a_changed_module_is_checked_from_the_start(self):
@@ -97,6 +99,8 @@ class PitMcpTests(unittest.TestCase):
       result = ask(call)["result"]
       self.assertTrue(result["isError"])
       self.assertIn(why, result["content"][0]["text"])
+    (self.repo / "calc.py").write_text("y = 1" + " + 1" * 5000 + "\n", encoding="utf-8")
+    self.assertTrue(ask(call)["result"]["isError"])  # too deep for the scorer
     (self.repo / "calc.py").write_text("def f(:\n", encoding="utf-8")
     self.assertIn("SyntaxError", ask(call)["result"]["content"][0]["text"])
     (self.repo / "calc.py").write_text(SOURCE, encoding="utf-8")
@@ -119,6 +123,29 @@ class PitMcpTests(unittest.TestCase):
     self.assertEqual([c.split("=")[0] for c in cmd if c.startswith(("py-pit=", "pele-calc=", "pit-flaky="))], ["py-pit"])
 
 
+  @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is part of macOS")
+  def test_the_tests_it_runs_cannot_leave_anything_behind(self):
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
+      (Path(outside) / "readable").write_text("x")
+      self._tests(f"""{F}{G}    import pathlib, socket
+    self.assertEqual(pathlib.Path({outside!r}, "readable").read_text(), "x")
+    pathlib.Path("here").write_text("x")
+    for blocked in (lambda: pathlib.Path({outside!r}, "left").write_text("x"),
+                    lambda: socket.create_connection(("192.0.2.1", 9), timeout=5)):
+      with self.assertRaises(PermissionError):
+        blocked()
+    with socket.create_server(("127.0.0.1", 0)) as s, socket.create_connection(s.getsockname()):
+      pass
+""")
+      config = Path(d) / "config.json"
+      config.write_text(json.dumps(self.config), encoding="utf-8")
+      cmd = [*loop._feedback_sandbox_cmd(d).split(), sys.executable, pit_mcp.__file__, str(config)]
+      call = json.dumps({"id": 1, "method": "tools/call", "params": {"name": "surviving_mutants"}}) + "\n"
+      answer = subprocess.run(cmd, input=call, capture_output=True, text=True, timeout=60)
+      self.assertIn('\\"still_missed\\": 0', answer.stdout, answer.stderr)
+      self.assertEqual(os.listdir(outside), ["readable"])
+
+
 class OutputLimitTests(unittest.TestCase):
   def test_only_a_lower_limit_is_raised(self):
     for body, limit, expected in (
@@ -126,6 +153,7 @@ class OutputLimitTests(unittest.TestCase):
         (b'{"max_tokens":4096}', 0, {"max_tokens": 4096}),
         (b'{"max_tokens":32000}', 16000, {"max_tokens": 32000}),
         (b'{"stream":true}', 16000, {"stream": True}),
+        (b'{"max_tokens":null}', 16000, {"max_tokens": None}),
         (b"[1]", 16000, [1]),
     ):
       self.assertEqual(json.loads(auto_improve._raise_output_limit(body, limit)), expected)

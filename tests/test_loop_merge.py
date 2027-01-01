@@ -244,9 +244,10 @@ class LoopMergeTests(unittest.TestCase):
 
   def test_an_agent_that_runs_out_of_time_is_judged_by_what_it_finished(self):
     self.agent_hangs = True
-    code, out, starts = self._main(rounds=2)
+    code, out, starts = self._main(rounds=5)
     self.assertEqual((code, len(starts)), (0, 2), out)
     self.assertIn("agent stopped after", out)
+    self.assertIn("spend $0.8000 >= ceiling $0.50", out)  # it cannot report what it cost
     self.assertIn("kept=True", out)
 
   def test_no_round_is_paid_for_after_the_target_is_saturated(self):
