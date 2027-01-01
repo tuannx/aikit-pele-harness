@@ -1822,6 +1822,29 @@ class PyPitSiteFilterAndDeadlineTests(unittest.TestCase):
         self.assertEqual(rep["score_bps"], 10000 if exp_total == 0 else 0, name)
         self.assertEqual(rep["verdict"], "pass", name)
 
+  def test_deadline_guard_is_inclusive_at_the_exact_deadline_instant(self):
+    """A deadline equal to the clock is already expired (`>=`, never `>`).
+
+    The frozen clock makes the boundary deterministic: `time.monotonic() >= deadline`
+    must break before the first mutant, so all sites are reported as unchecked.
+    """
+    import types
+    keys = self._keys()
+    self.assertGreaterEqual(len(keys), 2, "fixture must expose several distinct sites")
+    frozen = types.SimpleNamespace(monotonic=lambda: 1000.0)
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._repo(d)
+      with mock.patch.object(py_pit, "time", frozen):
+        rep = py_pit.run_mutation_suite(
+            repo, "calc.py", f"{sys.executable} -c pass",
+            jobs=1, k_runs=1, deadline=1000.0)
+    self.assertEqual(rep["baseline_status"], "PASS", rep)
+    self.assertEqual(rep["total"], 0, rep)
+    self.assertEqual(rep["mutants"], [], rep)
+    self.assertEqual([py_pit.site_key(u) for u in rep["unchecked"]], keys, rep)
+    self.assertEqual((rep["killed"], rep["timeout"], rep["survived"], rep["flaky"]), (0, 0, 0, 0), rep)
+    self.assertEqual((rep["score_bps"], rep["verdict"]), (10000, "pass"), rep)
+
 
 if __name__ == "__main__":
   unittest.main()
