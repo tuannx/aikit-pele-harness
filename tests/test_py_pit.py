@@ -96,6 +96,126 @@ class PyPitTests(unittest.TestCase):
         "cmd": "/aikit-pele-harness/.venv/bin/python -m unittest tests/test_auto_improve_and_gates.py",
     }))
 
+  def test_vitals_monitor_parse_etime_edge_table(self):
+    import vitals_monitor  # noqa: E402
+    f = vitals_monitor.parse_etime_seconds
+    # Compact edge table pinning every branch of parse_etime_seconds:
+    # - blank/None -> 0 (not 1),
+    # - unparseable day prefix ('X-') falls back to days=0 (not 1),
+    # - unparseable minute/second segment ('aa:bb') -> 0 (not 1),
+    # - single-field 'ss' -> days*86400 + ss with Add (not Sub),
+    # - 'mm:ss' with nonzero days uses true Multiply (not Divide) on BOTH
+    #   days*86400 and mm*60,
+    # - 'hh:mm:ss' with a 1-slot guard stays an == comparison (not !=).
+    table = [
+        ("", 0),
+        ("   ", 0),
+        (None, 0),
+        ("X-00:00:10", 10),
+        ("aa:bb", 0),
+        ("45", 45),
+        ("2-30", 172830),
+        ("1-05:30", 86730),
+        ("2-00:30", 172830),
+        ("1-02:03:04", 93784),
+        ("00:00", 0),
+        ("-", 0),
+        ("1-", 0),
+        ("::", 0),
+    ]
+    for raw, expected in table:
+      self.assertEqual(f(raw), expected, raw)
+      self.assertIs(type(f(raw)), int, raw)
+
+  def test_vitals_monitor_parse_ps_lines_table(self):
+    """Table-driven killers for parse_ps_lines: 7-field width rule, pid/ppid field
+    indices, self/monitor skip, keyword filter and bad-row skip."""
+    import vitals_monitor  # noqa: E402
+    me = os.getpid()
+    header = "PID PPID PGID %CPU RSS ETIME COMMAND"
+    valid = " 101  1  101  0.5  2048  00:05  /repo/aikit-pele-harness/run_local.py"
+    rows = vitals_monitor.parse_ps_lines([
+        "",
+        "   ",
+        header,
+        valid,
+        " 102  1  102  0.5  2048  00:05  /bin/sleep 30",  # outside keyword filter
+        " 103  1  103  0.5",  # too few fields
+        " x 1 1 0.5 1024 00:01 /repo/aikit-pele-harness/run.py",  # non-int pid
+        f" {me} 1 {me} 1.0 1024 00:05 /repo/aikit-pele-harness/run_local.py",  # self pid
+        " 104 1 104 1.0 1024 00:05 /repo/aikit-pele-harness/vitals_monitor.py",  # monitor itself
+    ])
+    self.assertEqual(rows, [{
+        "pid": 101,
+        "ppid": 1,
+        "pgid": 101,
+        "cpu_pct": 0.5,
+        "rss_mb": 2.0,
+        "etime_s": 5,
+        "cmd": "/repo/aikit-pele-harness/run_local.py",
+    }])
+    self.assertNotIn(me, [r["pid"] for r in rows])
+
+  def test_vitals_monitor_classify_runaway_mutant_killers(self):
+    """Table-driven killers pinning classify_runaway defaults, guard precedence,
+    conjunction scope and the >= runaway boundary."""
+    import vitals_monitor  # noqa: E402
+    cr = vitals_monitor.classify_runaway
+    # Missing ppid defaults to 0, and missing etime_s defaults to 0 (never 1):
+    # a healthy py-pit child must not be misread as an orphan/runaway.
+    self.assertIsNone(cr({"cmd": "python /tmp/py-pit-w-abc/repo/run_local.py",
+                          "ppid": 2, "etime_s": 5, "cpu_pct": 0.0}))
+    self.assertIsNone(cr({"cmd": "python /tmp/py-pit-w-abc/repo/run_local.py",
+                          "etime_s": 5, "cpu_pct": 0.0}))
+    self.assertIsNone(cr({"cmd": "python /tmp/py-pit-w-abc/repo/run_local.py",
+                          "ppid": 2, "cpu_pct": 0.0},
+                         max_pit_worker_s=1, max_cpu_pct=99.0, max_high_cpu_s=0))
+    # Loop-controller guard needs EITHER name and outranks every other branch.
+    for ctrl in ("run-pele-improve-loop.sh", "pele_improve_loop.py"):
+      self.assertIsNone(cr({"pid": 1, "ppid": 1, "pgid": 1, "cpu_pct": 99.0, "etime_s": 9999,
+                            "cmd": f"/repo/tools/{ctrl} py-pit-w-abc"}, max_harness_s=1))
+    # py-pit/unittest match needs the conjunction, not either substring alone.
+    self.assertIsNone(cr({"ppid": 1, "cpu_pct": 99.0, "etime_s": 9999,
+                          "cmd": "python -m unittest tests/test_x.py"}))
+    self.assertIsNone(cr({"ppid": 1, "cpu_pct": 99.0, "etime_s": 9999,
+                          "cmd": "/repo/aikit-pele-harness/run_local.py"}))
+    # etime_s == max_pit_worker_s is already runaway (>= boundary, not >).
+    base = {"ppid": 2, "cpu_pct": 0.0, "cmd": "python /tmp/py-pit-w-abc/repo/run_local.py"}
+    self.assertIsNone(cr({**base, "etime_s": 89}))
+    why = cr({**base, "etime_s": 90})
+    self.assertIsNotNone(why)
+    self.assertIn("runaway", why)
+
+  def test_vitals_monitor_prune_stale_pit_dirs_edge_cases(self):
+    """Symlinked py-pit-w-* entries are never followed/counted and a dir only
+    counts as pruned once it is really gone."""
+    import time
+    import vitals_monitor  # noqa: E402
+    old_tmp = tempfile.tempdir
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      stale = td_p / "py-pit-w-stale"
+      fresh = td_p / "py-pit-w-fresh"
+      target = td_p / "target"
+      link = td_p / "py-pit-w-link"
+      for d in (stale, fresh, target):
+        d.mkdir()
+      old = time.time() - 7200
+      os.utime(stale, (old, old))
+      os.utime(target, (old, old))
+      os.symlink(str(target), str(link))
+      try:
+        tempfile.tempdir = td
+        self.assertEqual(vitals_monitor.prune_stale_pit_dirs(max_age_s=1800, dry_run=True), 1)
+        self.assertTrue(stale.is_dir() and target.is_dir())
+        self.assertEqual(vitals_monitor.prune_stale_pit_dirs(max_age_s=1800, dry_run=False), 1)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.is_dir())
+        self.assertTrue(target.is_dir())
+        self.assertTrue(link.is_symlink())
+      finally:
+        tempfile.tempdir = old_tmp
+
   def test_pele_deliverables_pit_triage_and_paired_summary(self):
     import zipfile
     import pele_deliverables  # noqa: E402
@@ -552,6 +672,597 @@ class PyPitTests(unittest.TestCase):
           "    >    2: a1 = 1\n"
           "         3: a2 = 2",
       )
+
+  def test_run_paired_bench_run_one_int_and_arith_mutants(self):
+    # Kills surviving mutants in tools/run_paired_bench.py:
+    #   118 int_const 0->1 (size guard), 135 Or->And (cost proxy), 144 Div->Mult
+    #   (cache pct), 145 int_const 0->1 (missing output tokens), 166 Div->Mult
+    #   (mean score), 169 int_const 1->0 (error count).
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    class _Proc:
+      def __init__(self, rc):
+        self.returncode = rc
+        self.stderr = ""
+
+    real_getsize = os.path.getsize
+    seen = {}
+
+    def _run_with(payload, rc=0):
+      def fake_subproc_run(cmd, **kw):
+        raw = cmd[cmd.index("--out") + 1]
+        Path(raw).write_text(json.dumps(payload), encoding="utf-8")
+        seen["out"] = raw  # exact argv string that _run_one later stat()s
+        return _Proc(rc)
+
+      def fake_getsize(path):
+        # Report 1 byte: original `> 0` accepts it, mutant `> 1` drops the payload.
+        if str(path) == seen.get("out"):
+          return 1
+        return real_getsize(path)
+
+      with mock.patch.object(run_paired_bench.subprocess, "run", fake_subproc_run), \
+          mock.patch.object(run_paired_bench.os.path, "getsize", fake_getsize):
+        return run_paired_bench._run_one("v1", "beam-mini", "deepseek-chat", 12, "catalog")
+
+    row = _run_with({
+        "grade": {"score": 1.0, "checks": {"a": True, "b": False}},
+        "tokens": {"input": 400, "cached": 100, "calls": 7, "output": 55},
+    })
+    self.assertEqual(row["score"], 1.0)
+    self.assertEqual(row["rc"], 0)
+    self.assertEqual(row["failed"], ["b"])
+    self.assertEqual(row["calls"], 7)
+    self.assertEqual(row["input_tokens"], 400)
+    self.assertEqual(row["cache_pct"], 25.0)  # 100*100/400, not 100*400*100
+    self.assertEqual(row["output_tokens"], 55)
+    self.assertGreater(row["cost_usd"], 0.0)  # must not collapse to 0.0
+    self.assertIsNone(row["error"])
+
+    # Missing "output" token key defaults to 0, never 1.
+    row2 = _run_with({
+        "grade": {"score": 1.0, "checks": {}},
+        "tokens": {"input": 400, "cached": 100, "calls": 1},
+    })
+    self.assertEqual(row2["output_tokens"], 0)
+    self.assertEqual(row2["cache_pct"], 25.0)
+    self.assertGreater(row2["cost_usd"], 0.0)
+
+    summary = run_paired_bench.summarize_paired(
+        [
+            {"arm": "b0", "task": "t1", "score": 1.0, "calls": 4, "cost_usd": 0.01, "rc": 0},
+            {"arm": "b0", "task": "t2", "score": 0.5, "calls": 2, "cost_usd": 0.01, "error": "boom"},
+            {"arm": "b0", "task": "t3", "score": 1.0, "calls": 3, "cost_usd": 0.02, "rc": 2},
+        ],
+        ("t1", "t2", "t3"),
+    )
+    b0 = summary["arms"]["b0"]
+    self.assertEqual(b0["tasks"], 3)
+    self.assertEqual(b0["mean_score"], 0.8333)  # 2.5/3, not 2.5*3
+    self.assertEqual(b0["errors"], 2)  # one via error, one via rc != 0
+    self.assertEqual(b0["total_calls"], 9)
+    self.assertEqual(b0["total_cost_usd"], 0.04)
+
+  def test_run_paired_bench_cache_pct_and_summary_delta_edges(self):
+    # Table of edges that kill the remaining survivors in tools/run_paired_bench.py:
+    #   144 int_const 1->0   cache_pct rounds to 1 decimal (not 0)
+    #   166 int_const 1->0   max(1, len(vals)) zero-division guard for empty arms
+    #   169 compare NotEq->Eq  `rc != 0` counts errors; clean rc=0 rows do not
+    #   175 binop Sub->Add   score_delta is v1 - b0
+    #   177 binop Sub->Add   cost_delta_usd is v1 - b0
+    #   178 compare LtE->Lt  equal totals still satisfy cost_le_baseline
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    class _Proc:
+      def __init__(self, rc):
+        self.returncode = rc
+        self.stderr = ""
+
+    def fake_subproc_run(cmd, **kw):
+      raw = cmd[cmd.index("--out") + 1]
+      Path(raw).write_text(json.dumps({
+          "grade": {"score": 1.0, "checks": {}},
+          "tokens": {"input": 3, "cached": 1, "calls": 1, "output": 0},
+      }), encoding="utf-8")
+      return _Proc(0)
+
+    with mock.patch.object(run_paired_bench.subprocess, "run", fake_subproc_run):
+      row = run_paired_bench._run_one("v1", "beam-mini", "deepseek-chat", 12, "catalog")
+    # 100 * 1 / 3 == 33.333...; round(..., 1) -> 33.3, a 1->0 mutant gives 33.0.
+    self.assertEqual(row["cache_pct"], 33.3)
+
+    # An arm whose rows match no task in the suite keeps tasks=0 and mean 0.0; the
+    # `max(1, len(vals))` guard mutated to `max(0, ...)` raises ZeroDivisionError.
+    empty = run_paired_bench.summarize_paired(
+        [{"arm": "b0", "task": "other", "score": 1.0, "calls": 1, "cost_usd": 0.01, "rc": 0}],
+        ("t1",),
+    )
+    self.assertEqual(empty["arms"]["b0"]["tasks"], 0)
+    self.assertEqual(empty["arms"]["b0"]["mean_score"], 0.0)
+    self.assertIsNone(empty["delta_v1_minus_b0"])
+
+    def _row(arm, task, score=1.0, calls=1, cost=0.01, rc=0, error=None):
+      out = {"arm": arm, "task": task, "score": score, "calls": calls, "cost_usd": cost, "rc": rc}
+      if error is not None:
+        out["error"] = error
+      return out
+
+    # Error counting table: only non-zero rc (or an explicit error) is an error.
+    # t2 is always a clean rc=0 row, t1 carries the varying rc/error.
+    err_table = [
+        # name, b0 t1 rc, v1 t1 rc, v1 t1 error, want b0 errors, want v1 errors
+        ("all_clean", 0, 0, None, 0, 0),
+        ("single_nonzero_rc", 0, 7, None, 0, 1),
+        ("explicit_error_wins", 0, 0, "boom", 0, 1),
+    ]
+    for name, b0_rc, v1_rc, v1_err, want_b0, want_v1 in err_table:
+      rep = run_paired_bench.summarize_paired(
+          [_row("b0", "t1", rc=b0_rc), _row("b0", "t2", rc=0),
+           _row("v1", "t1", rc=v1_rc, error=v1_err), _row("v1", "t2", rc=0)],
+          ("t1", "t2"),
+      )
+      self.assertEqual(rep["arms"]["b0"]["errors"], want_b0, name)
+      self.assertEqual(rep["arms"]["v1"]["errors"], want_v1, name)
+
+    # Delta table: b0/v1 scores and costs are asymmetric so Sub->Add is visible,
+    # and the equal-cost row pins `<=` (an Lt mutant flips it to False).
+    delta_table = [
+        # name, b0 (score, calls, cost), v1 (score, calls, cost),
+        # want score_delta, calls_delta, cost_delta, cost_le, calls_le
+        ("equal_cost_higher_score", (0.5, 4, 0.5), (0.75, 4, 0.5), 0.25, 0, 0.0, True, True),
+        ("strictly_cheaper", (1.0, 6, 0.5), (1.0, 2, 0.25), 0.0, -4, -0.25, True, True),
+        ("strictly_more_expensive", (0.25, 2, 0.25), (0.75, 5, 0.75), 0.5, 3, 0.5, False, False),
+    ]
+    for name, b0_row, v1_row, want_sd, want_cd, want_costd, want_costle, want_callsle in delta_table:
+      rep = run_paired_bench.summarize_paired(
+          [_row("b0", "t1", *b0_row, rc=0), _row("v1", "t1", *v1_row, rc=0)],
+          ("t1",),
+      )
+      d = rep["delta_v1_minus_b0"]
+      self.assertEqual(d["score_delta"], want_sd, name)
+      self.assertEqual(d["calls_delta"], want_cd, name)
+      self.assertEqual(d["cost_delta_usd"], want_costd, name)
+      self.assertIs(d["cost_le_baseline"], want_costle, name)
+      self.assertIs(d["calls_le_baseline"], want_callsle, name)
+
+  def test_run_paired_bench_write_report_and_main_default_out(self):
+    # Kills the final survivors in tools/run_paired_bench.py:
+    #   169 int_const 0->1      missing "rc" defaults to 0 (clean); rc==1 is an error
+    #   196 compare In->NotIn   known tasks sort by suite order, unknowns sort last
+    #   198 bool_const True->False  nested out dir reused without FileExistsError
+    #   199 binop Add->Sub       temp suffix is ".tmp"
+    #   200 binop Add->Sub       report text keeps its trailing newline
+    #   218 binop Div->Mult      default --out builds ROOT / "runs" / ... at parse time
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    # (a) absent "rc" key must count as rc=0 (not an error); rc==1 must count.
+    rep = run_paired_bench.summarize_paired(
+        [
+            {"arm": "b0", "task": "t1", "score": 1.0, "calls": 1, "cost_usd": 0.01},
+            {"arm": "b0", "task": "t2", "score": 1.0, "calls": 1, "cost_usd": 0.01, "rc": 1},
+            {"arm": "b0", "task": "t3", "score": 1.0, "calls": 1, "cost_usd": 0.01, "rc": 0},
+        ],
+        ("t1", "t2", "t3"),
+    )
+    self.assertEqual(rep["arms"]["b0"]["errors"], 1)
+
+    with tempfile.TemporaryDirectory() as td:
+      out = Path(td) / "nested" / "deep" / "rep.json"
+      rows = [
+          {"arm": "v1", "task": "zzz-unknown", "score": 0.5, "calls": 1, "cost_usd": 0.01, "rc": 0},
+          {"arm": "b0", "task": "t2", "score": 1.0, "calls": 2, "cost_usd": 0.02, "rc": 0},
+          {"arm": "b0", "task": "t1", "score": 0.0, "calls": 3, "cost_usd": 0.03, "rc": 0},
+      ]
+      rep = run_paired_bench._write_report(out, rows, ("t1", "t2"), model="m", provider="p")
+      raw = out.read_text(encoding="utf-8")
+      self.assertTrue(raw.endswith("\n"))
+      self.assertEqual(json.loads(raw), rep)
+      # Suite order (t1, t2) is kept and the unknown task is pushed to the end.
+      self.assertEqual([r["task"] for r in rep["rows"]], ["t1", "t2", "zzz-unknown"])
+      self.assertFalse((out.parent / (out.name + ".tmp")).exists())
+      # A second write into the same, already existing nested directory must succeed.
+      rep2 = run_paired_bench._write_report(out, rows, ("t1", "t2"), model="m", provider="p")
+      self.assertEqual(rep2["arms"]["b0"]["tasks"], 2)
+
+      fake_row = {
+          "arm": "b0", "task": "beam-mini", "score": 1.0, "calls": 2, "cache_pct": 50.0,
+          "cost_usd": 0.01, "failed": 0, "error": None, "rc": 0,
+      }
+      mock_out = Path(td) / "main_out" / "m.json"
+      with mock.patch.object(run_paired_bench, "_run_one", lambda *a, **k: dict(fake_row)):
+        rc = run_paired_bench.main([
+            "--suite", "quick", "--tasks", "beam-mini", "--arms", "b0",
+            "--model", "deepseek-flash", "--out", str(mock_out), "--jobs", "1",
+        ])
+      self.assertEqual(rc, 0)
+      self.assertEqual(json.loads(mock_out.read_text(encoding="utf-8"))["arms"]["b0"]["tasks"], 1)
+
+  def test_run_paired_bench_main_resume_gating_jobs_and_flush_table(self):
+    # Table-driven kills for the surviving main() mutants in tools/run_paired_bench.py:
+    #   229 boolop And->Or        --resume off must ignore an existing report on disk
+    #   232 boolop Or->And        a non-empty rows list must still be read on --resume
+    #   234 boolop And->Or        rc!=0 / error rows are never carried over
+    #   241 int_const 1->0        --jobs 0 clamps to 1 worker instead of raising
+    #   257 bool_const True->False  per-row progress print flushes
+    #   261 bool_const True->False  summary print flushes
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    def row(arm, task, rc=0, error=None):
+      return {
+          "arm": arm, "task": task, "score": 1.0, "failed": [], "calls": 3,
+          "input_tokens": 1000, "cached_tokens": 500, "cache_pct": 50.0,
+          "output_tokens": 100, "cost_usd": 0.002, "rc": rc, "error": error,
+      }
+
+    def drive(out_path, argv, prev_rows=None):
+      if out_path.exists():
+        out_path.unlink()
+      if prev_rows is not None:
+        out_path.write_text(json.dumps({"rows": prev_rows}), encoding="utf-8")
+      seen, printed = [], []
+
+      def fake_one(arm, task, *rest, **kw):
+        seen.append((arm, task))
+        return row(arm, task)
+
+      def fake_print(*args, **kw):
+        printed.append((" ".join(str(a) for a in args), kw.get("flush")))
+
+      with mock.patch.object(run_paired_bench, "_run_one", side_effect=fake_one), \
+          mock.patch("builtins.print", side_effect=fake_print):
+        rc = run_paired_bench.main(
+            argv + ["--tasks", "beam-mini", "--arms", "b0,v1", "--out", str(out_path)]
+        )
+      return rc, seen, printed
+
+    with tempfile.TemporaryDirectory() as td:
+      out = Path(td) / "report.json"
+      good = row("b0", "beam-mini")
+      # (argv_extra, prev_rows, b0 must re-run?, label)
+      cases = (
+          (["--jobs", "1"], [good], True, "no --resume ignores an existing report"),
+          (["--jobs", "1", "--resume"], [good], False, "--resume reuses the completed pair"),
+          (["--jobs", "1", "--resume"], [row("b0", "beam-mini", rc=1)], True, "rc!=0 rows re-run"),
+          (["--jobs", "1", "--resume"], [row("b0", "beam-mini", rc=0, error="boom")], True,
+           "error rows re-run"),
+          (["--jobs", "1", "--resume"], [row("b1", "beam-mini")], True, "unknown arm ignored"),
+          (["--jobs", "1", "--resume"], None, True, "missing report file is a no-op"),
+          (["--jobs", "0"], None, True, "--jobs 0 clamps to one worker"),
+      )
+      for argv, prev_rows, b0_ran, label in cases:
+        rc, seen, printed = drive(out, argv, prev_rows=prev_rows)
+        self.assertEqual(rc, 0, label)
+        self.assertEqual(("b0", "beam-mini") in seen, b0_ran, label)
+        self.assertIn(("v1", "beam-mini"), seen, label)
+        self.assertTrue(printed, label)
+        self.assertTrue(all(flush is True for _, flush in printed), (label, printed))
+        self.assertTrue(any("[paired]" in text for text, _ in printed), label)
+        self.assertTrue(any("=== SUMMARY ===" in text for text, _ in printed), label)
+
+
+class VitalsMonitorWatchdogTests(unittest.TestCase):
+  """Table-driven regression tests for tools/vitals_monitor.py classify/terminate."""
+
+  PIT_CMD = "python -m unittest tests/test_py_pit.py aikit-pele-harness"
+  HARNESS_CMD = "python alien-harness serve.py aikit-pele-harness"
+
+  def test_classify_runaway_boundary_table(self):
+    import vitals_monitor as vm
+    # (proc, expected_substring or None, label)
+    cases = (
+        # line 115: etime_s >= max_pit_worker_s is inclusive.
+        ({"cmd": self.PIT_CMD, "ppid": 2, "etime_s": 90, "cpu_pct": 1.0},
+         "runaway", "pit worker etime==max_pit_worker_s"),
+        # line 117: cpu >= max_cpu_pct AND etime_s >= max_high_cpu_s are inclusive.
+        ({"cmd": self.PIT_CMD, "ppid": 2, "etime_s": 45, "cpu_pct": 85.0},
+         "high-CPU", "cpu==max_cpu_pct with etime==max_high_cpu_s"),
+        # line 120: BOTH 'alien-harness' and 'aikit-pele-harness' must appear in cmd.
+        ({"cmd": "python aikit-pele-harness serve.py", "ppid": 2, "etime_s": 600, "cpu_pct": 1.0},
+         None, "aikit-pele-harness without alien-harness is not a harness process"),
+        # line 121: etime_s >= max_harness_s is inclusive.
+        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 540, "cpu_pct": 1.0},
+         "stuck", "harness etime==max_harness_s"),
+        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 539, "cpu_pct": 1.0},
+         None, "harness etime below max_harness_s"),
+        # loop controllers are never classified.
+        ({"cmd": "bash run-pele-improve-loop.sh alien-harness aikit-pele-harness",
+          "ppid": 1, "etime_s": 9999, "cpu_pct": 99.0}, None, "loop controller exempt"),
+    )
+    defaults = vm.classify_runaway.__kwdefaults__
+    self.assertEqual(
+        (defaults["max_pit_worker_s"], defaults["max_cpu_pct"],
+         defaults["max_high_cpu_s"], defaults["max_harness_s"]),
+        (90, 85.0, 45, 540),
+        "keyword-only defaults pinned",
+    )
+    for proc, expect, label in cases:
+      got = vm.classify_runaway(proc)
+      if expect is None:
+        self.assertIsNone(got, (label, got))
+      else:
+        self.assertIsNotNone(got, label)
+        self.assertIn(expect, got, label)
+
+  def test_terminate_process_signal_routing_table(self):
+    import signal as sig_mod
+    from unittest import mock
+    import vitals_monitor as vm
+    own_pgrp = os.getpgrp()
+    foreign_pg = max(own_pgrp + 1, 2)
+    # (pgid, pass_dry_run, dry_run, use_killpg, use_kill, expected_rc, label)
+    cases = (
+        (foreign_pg, True, False, True, False, True,
+         "pgid>1 and != own pgroup routes to killpg"),
+        (1, True, False, False, True, True, "pgid==1 falls back to kill(pid)"),
+        (own_pgrp, True, False, False, True, True, "own pgroup falls back to kill(pid)"),
+        (foreign_pg, True, True, False, False, True, "dry_run signals nothing yet returns True"),
+        (foreign_pg, False, False, True, False, True,
+         "default dry_run is False so signals are sent"),
+    )
+    for pgid, pass_dry, dry_run, use_pg, use_k, exp_rc, label in cases:
+      with mock.patch.object(vm.os, "killpg") as m_pg, \
+          mock.patch.object(vm.os, "kill") as m_k, \
+          mock.patch.object(vm.time, "sleep") as m_sl:
+        rc = (vm.terminate_process(4242, pgid, dry_run=dry_run) if pass_dry
+              else vm.terminate_process(4242, pgid))
+      self.assertIs(rc, exp_rc, label)
+      if use_pg:
+        self.assertEqual([c.args[1] for c in m_pg.call_args_list],
+                         [sig_mod.SIGTERM, sig_mod.SIGKILL], label)
+        self.assertTrue(all(c.args[0] == pgid for c in m_pg.call_args_list), label)
+        m_k.assert_not_called()
+        self.assertEqual(m_sl.call_count, 1, label)
+      elif use_k:
+        self.assertEqual([c.args[1] for c in m_k.call_args_list],
+                         [sig_mod.SIGTERM, sig_mod.SIGKILL], label)
+        self.assertTrue(all(c.args[0] == 4242 for c in m_k.call_args_list), label)
+        m_pg.assert_not_called()
+        self.assertEqual(m_sl.call_count, 1, label)
+      else:
+        m_pg.assert_not_called()
+        m_k.assert_not_called()
+        m_sl.assert_not_called()
+
+  def test_terminate_process_failure_paths_and_sleep_order(self):
+    import signal as sig_mod
+    from unittest import mock
+    import vitals_monitor as vm
+    foreign_pg = max(os.getpgrp() + 1, 2)
+
+    # sleep(0.5) belongs strictly between SIGTERM and SIGKILL (not after SIGKILL).
+    for use_pg in (True, False):
+      events = []
+
+      def record(*args):
+        events.append(("signal", args[-1]))
+
+      def record_sleep(_s):
+        events.append(("sleep", None))
+
+      pgid = foreign_pg if use_pg else 1
+      with mock.patch.object(vm.os, "killpg", side_effect=record) as m_pg, \
+          mock.patch.object(vm.os, "kill", side_effect=record) as m_k, \
+          mock.patch.object(vm.time, "sleep", side_effect=record_sleep):
+        self.assertIs(vm.terminate_process(4242, pgid), True)
+      if use_pg:
+        m_k.assert_not_called()
+      else:
+        m_pg.assert_not_called()
+      self.assertEqual(
+          events,
+          [("signal", sig_mod.SIGTERM), ("sleep", None), ("signal", sig_mod.SIGKILL)],
+          f"SIGTERM -> sleep -> SIGKILL order (use_pg={use_pg})")
+
+    # ProcessLookupError means the worker already exited -> True, no fallback/sleep.
+    with mock.patch.object(vm.os, "killpg", side_effect=ProcessLookupError) as m_pg, \
+        mock.patch.object(vm.os, "kill") as m_k, \
+        mock.patch.object(vm.time, "sleep") as m_sl:
+      self.assertIs(vm.terminate_process(4242, foreign_pg), True)
+    self.assertEqual(m_pg.call_count, 1)
+    m_k.assert_not_called()
+    m_sl.assert_not_called()
+
+    # PermissionError on the group falls back to kill(pid); if that fallback
+    # also fails the kill did NOT succeed -> False and no sleep.
+    for err in (PermissionError, ProcessLookupError):
+      with mock.patch.object(vm.os, "killpg", side_effect=PermissionError) as m_pg, \
+          mock.patch.object(vm.os, "kill", side_effect=err) as m_k, \
+          mock.patch.object(vm.time, "sleep") as m_sl:
+        self.assertIs(vm.terminate_process(4242, foreign_pg), False, err.__name__)
+      self.assertEqual(m_pg.call_count, 1)
+      self.assertEqual(m_k.call_count, 1)
+      m_sl.assert_not_called()
+
+  def test_prune_stale_pit_dirs_defaults_boundary_and_rmtree_flags(self):
+    from unittest import mock
+    import vitals_monitor as vm
+    now = 1_800_000_000.0
+    old_tmp = tempfile.tempdir
+    with tempfile.TemporaryDirectory() as td:
+      td_p = Path(td)
+      stale = td_p / "py-pit-w-stale"
+      exact = td_p / "py-pit-w-exact"
+      for d in (stale, exact):
+        d.mkdir()
+      # exactly max_age_s old is still stale: only age < max_age_s is skipped.
+      os.utime(stale, (now - 7200, now - 7200))
+      os.utime(exact, (now - 1800, now - 1800))
+      try:
+        tempfile.tempdir = td
+        with mock.patch.object(vm.time, "time", return_value=now), \
+            mock.patch.object(vm.shutil, "rmtree",
+                              wraps=vm.shutil.rmtree) as m_rm:
+          # default dry_run is False: stale dirs are really removed.
+          n = vm.prune_stale_pit_dirs(max_age_s=1800)
+        self.assertEqual(n, 2)
+        self.assertFalse(stale.exists())
+        self.assertFalse(exact.exists())
+        self.assertEqual(m_rm.call_count, 2)
+        self.assertTrue(
+            all(c.kwargs.get("ignore_errors") is True for c in m_rm.call_args_list),
+            "rmtree must be called with ignore_errors=True")
+      finally:
+        tempfile.tempdir = old_tmp
+
+
+  def test_collect_vitals_defaults_kwargs_and_aggregates(self):
+    """Pins collect_vitals keyword defaults, subprocess capture flags, worktree
+    line counting, the cpu_count() fallback and 1-decimal rounding of the sums."""
+    from types import SimpleNamespace
+    from unittest import mock
+    import vitals_monitor as vm
+    d = vm.collect_vitals.__kwdefaults__
+    self.assertEqual(
+        (d["dry_run"], d["max_pit_worker_s"], d["max_cpu_pct"], d["max_high_cpu_s"]),
+        (False, 90, 85.0, 45), "collect_vitals keyword-only defaults pinned")
+    # pids far from the test's own pid so parse_ps_lines' self-skip cannot apply.
+    p1, p2 = os.getpid() + 100000, os.getpid() + 100001
+    ps_out = "\n".join([
+        "PID PPID PGID %CPU RSS ETIME COMMAND",
+        f" {p1}  2 {p1} 1.25 1024 00:05 /repo/aikit-pele-harness/run_local.py",
+        f" {p2}  2 {p2} 2.32 1536 00:05 /repo/aikit-pele-harness/run_local.py",
+    ])
+    wt_out = "worktree /repo\nHEAD aaa\n\nworktree /repo/wt\nHEAD bbb\n"
+    seen = []
+
+    def fake_run(argv, **kw):
+      seen.append((list(argv), kw))
+      return SimpleNamespace(stdout=ps_out if argv[0] == "ps" else wt_out, returncode=0)
+
+    # (collect_vitals kwargs, os.cpu_count() value, expected dry_run, expected cpu_count)
+    cases = (
+        ({}, 8, False, 8),
+        ({"dry_run": True}, 8, True, 8),
+        ({}, None, False, 1),  # os.cpu_count() may return None -> fall back to 1
+    )
+    for call_kw, cpu_n, exp_dry, exp_cpu in cases:
+      seen.clear()
+      with mock.patch.object(vm.subprocess, "run", side_effect=fake_run), \
+          mock.patch.object(vm, "prune_stale_pit_dirs", return_value=3) as m_prune, \
+          mock.patch.object(vm.os, "cpu_count", return_value=cpu_n), \
+          mock.patch.object(vm.os, "getloadavg", return_value=(1.234, 0.5, 0.25), create=True):
+        snap = vm.collect_vitals(**call_kw)
+      m_prune.assert_called_once_with(dry_run=exp_dry)
+      self.assertIs(snap["dry_run"], exp_dry, call_kw)
+      self.assertEqual(snap["cpu_count"], exp_cpu, call_kw)
+      self.assertEqual(snap["pele_proc_count"], 2, call_kw)
+      self.assertEqual(snap["pele_cpu_pct_total"], 3.6, call_kw)  # 3.57 -> 3.6 (not 4.0)
+      self.assertEqual(snap["pele_rss_mb_total"], 2.5, call_kw)  # 1.0 + 1.5
+      self.assertEqual(snap["worktree_count"], 2, call_kw)
+      self.assertEqual(snap["stale_pit_dirs_pruned"], 3, call_kw)
+      self.assertEqual(snap["killed_runaways"], [], call_kw)
+      self.assertEqual(snap["load_avg"], [1.23, 0.5, 0.25], call_kw)
+      self.assertEqual([c[0][0] for c in seen], ["ps", "git"], call_kw)
+      for (argv, kw), exp_timeout in zip(seen, (15, 10)):
+        self.assertIs(kw.get("capture_output"), True, argv)
+        self.assertIs(kw.get("text"), True, argv)
+        self.assertEqual(kw.get("timeout"), exp_timeout, argv)
+
+  def test_collect_vitals_degrades_on_subprocess_failure_and_kills_runaways(self):
+    """A missing/slow/failing ps or git must degrade to an empty snapshot
+    instead of aborting the watchdog loop; detected runaways are still reported."""
+    import subprocess as sp
+    from types import SimpleNamespace
+    from unittest import mock
+    import vitals_monitor as vm
+    failures = (
+        OSError("ps not found"),
+        sp.TimeoutExpired("ps", 15),
+        sp.SubprocessError("git worktree failed"),
+        [SimpleNamespace(stdout=None, returncode=1)] * 2,
+        [SimpleNamespace(stdout="", returncode=0)] * 2,
+    )
+    for effect in failures:
+      with mock.patch.object(vm.subprocess, "run", side_effect=effect), \
+          mock.patch.object(vm, "prune_stale_pit_dirs", return_value=0), \
+          mock.patch.object(vm.os, "cpu_count", return_value=2):
+        snap = vm.collect_vitals()
+      self.assertEqual(
+          (snap["pele_proc_count"], snap["pele_rss_mb_total"], snap["worktree_count"],
+           snap["killed_runaways"]),
+          (0, 0.0, 0, []), repr(effect))
+
+    rp = os.getpid() + 100002
+    ps_out = "\n".join([
+        "PID PPID PGID %CPU RSS ETIME COMMAND",
+        f" {rp}  1 {rp} 95.0 1024 00:05 python /tmp/py-pit-w-abc/repo/run_local.py",
+    ])
+    with mock.patch.object(
+        vm.subprocess, "run",
+        side_effect=[SimpleNamespace(stdout=ps_out), SimpleNamespace(stdout="worktree /repo\n")]), \
+        mock.patch.object(vm, "prune_stale_pit_dirs", return_value=0), \
+        mock.patch.object(vm, "terminate_process", return_value=True) as m_term, \
+        mock.patch.object(vm.os, "cpu_count", return_value=2):
+      snap = vm.collect_vitals(dry_run=True)
+    m_term.assert_called_once_with(rp, rp, dry_run=True)
+    self.assertEqual(snap["worktree_count"], 1)
+    self.assertEqual(len(snap["killed_runaways"]), 1)
+    self.assertIn("orphan", snap["killed_runaways"][0]["reason"])
+    self.assertIs(snap["killed_runaways"][0]["killed"], True)
+
+  def test_main_creates_nested_out_dir_writes_newline_jsonl_and_prints_flushed(self):
+    """Pins tools/vitals_monitor.py main() end-to-end behaviour in one table:
+    nested --out parents are created (parents=True), a second run on the same
+    path is idempotent (exist_ok=True) and appends, the JSONL record is
+    json.dumps(snap) terminated by a real "\\n", the summary line reports
+    load_avg[0] (not [1]), every print() call is flush=True, each runaway gets
+    its own KILLED line, and the process exits 0."""
+    import json as _json
+    from unittest import mock
+    import vitals_monitor as vm
+
+    runaway = {"pid": 4242, "pgid": 4200, "reason": "orphan pit worker", "killed": True, "cmd": "x"}
+    # (killed_runaways, expected status token, expected extra print lines)
+    cases = (
+        ([], "OK", 0),
+        ([runaway, dict(runaway, pid=4343, pgid=4300, reason="high cpu")], "ALERT_KILLED", 2),
+    )
+    for killed, exp_status, exp_extra in cases:
+      snap = {
+          "timestamp": "2026-01-01T00:00:00+00:00",
+          "load_avg": [1.23, 4.56, 7.89],  # distinct so index [1] is detectable
+          "cpu_count": 8,
+          "pele_proc_count": 2,
+          "pele_cpu_pct_total": 51.5,
+          "pele_rss_mb_total": 2048.0,
+          "worktree_count": 3,
+          "stale_pit_dirs_pruned": 4,
+          "killed_runaways": list(killed),
+          "dry_run": True,
+      }
+      with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "missing" / "nested" / "vitals.jsonl"  # two absent parents
+        # Rep 1 proves parents=True (nested mkdir); rep 2 on the SAME path proves
+        # exist_ok=True (no FileExistsError) and append-mode JSONL growth.
+        for rep in (1, 2):
+          calls = []
+          with mock.patch.object(vm, "collect_vitals", return_value=snap) as m_collect, \
+              mock.patch("builtins.print", lambda *a, **kw: calls.append(("".join(str(x) for x in a), kw))):
+            rc = vm.main(["--dry-run", "--out", str(out), "--max-cpu-pct", "77.5"])
+          self.assertEqual(rc, 0, killed)
+          m_collect.assert_called_once_with(
+              dry_run=True, max_pit_worker_s=90, max_cpu_pct=77.5, max_high_cpu_s=45)
+          raw = out.read_text(encoding="utf-8")
+          self.assertTrue(raw.endswith("\n"), repr(raw))
+          self.assertEqual(raw.count("\n"), rep, raw)
+          self.assertEqual([_json.loads(ln) for ln in raw.splitlines()], [snap] * rep)
+          self.assertEqual(len(calls), 1 + exp_extra, calls)
+          for text, kw in calls:
+            self.assertIs(kw.get("flush"), True, text)
+          self.assertIn(f"[vitals] {exp_status} ", calls[0][0], killed)
+          self.assertIn("load=1.23/8 ", calls[0][0], killed)
+          self.assertIn("killed=" + str(len(killed)) + " ", calls[0][0], killed)
+          self.assertIn("cpu=51.5%", calls[0][0], killed)
+          for k, (text, _) in zip(killed, calls[1:]):
+            self.assertIn(f"KILLED pid={k['pid']} pgid={k['pgid']}: {k['reason']}", text)
 
 
 if __name__ == "__main__":

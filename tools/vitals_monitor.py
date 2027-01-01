@@ -57,7 +57,9 @@ def parse_ps_lines(lines: list[str]) -> list[dict]:
   out = []
   for raw in lines:
     ln = raw.strip()
-    if not ln or ln.startswith("PID"):
+    if not ln:
+      continue
+    if ln.startswith("PID"):
       continue
     parts = ln.split(None, 6)
     if len(parts) < 7:
@@ -146,19 +148,45 @@ def terminate_process(pid: int, pgid: int, dry_run: bool = False) -> bool:
 
 
 def prune_stale_pit_dirs(max_age_s: int = 1800, dry_run: bool = False) -> int:
-  """Removes stale /tmp/py-pit-w-* directories older than max_age_s."""
+  """Removes stale /tmp/py-pit-w-* directories older than max_age_s.
+
+  Symlinked entries are neither followed nor counted (a world-writable /tmp lets
+  any user plant `py-pit-w-*` symlinks; shutil.rmtree refuses them anyway), and
+  a directory only counts as pruned once it is actually gone.
+  """
   tmp_dir = Path(tempfile.gettempdir())
   now = time.time()
   removed = 0
   for p in tmp_dir.glob("py-pit-w-*"):
     try:
-      if p.is_dir() and (now - p.stat().st_mtime) >= max_age_s:
-        if not dry_run:
-          shutil.rmtree(p, ignore_errors=True)
+      if p.is_symlink():
+        continue
+      if not p.is_dir():
+        continue
+      if (now - p.stat().st_mtime) < max_age_s:
+        continue
+      if dry_run:
+        removed += 1
+        continue
+      shutil.rmtree(p, ignore_errors=True)
+      if not p.exists():
         removed += 1
     except OSError:
       continue
   return removed
+
+
+def _run_capture(argv: list[str], timeout: int) -> str:
+  """Runs argv and returns its stdout, degrading to "" on any OS/timeout failure.
+
+  The watchdog runs unattended every 60s: a missing, slow or killed `ps`/`git`
+  must yield an empty snapshot, never an exception that aborts the loop.
+  """
+  try:
+    res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+  except (OSError, subprocess.SubprocessError):
+    return ""
+  return res.stdout or ""
 
 
 def collect_vitals(
@@ -168,11 +196,8 @@ def collect_vitals(
     max_cpu_pct: float = 85.0,
     max_high_cpu_s: int = 45,
 ) -> dict:
-  ps = subprocess.run(
-      ["ps", "-axo", "pid,ppid,pgid,%cpu,rss,etime,command"],
-      capture_output=True, text=True, timeout=15,
-  )
-  procs = parse_ps_lines(ps.stdout.splitlines())
+  ps_out = _run_capture(["ps", "-axo", "pid,ppid,pgid,%cpu,rss,etime,command"], 15)
+  procs = parse_ps_lines(ps_out.splitlines())
   killed = []
   for pr in procs:
     why = classify_runaway(
@@ -186,11 +211,8 @@ def collect_vitals(
       killed.append({"pid": pr["pid"], "pgid": pr["pgid"], "reason": why, "killed": ok, "cmd": pr["cmd"][:160]})
 
   pruned = prune_stale_pit_dirs(dry_run=dry_run)
-  wt = subprocess.run(
-      ["git", "-C", str(ROOT), "worktree", "list", "--porcelain"],
-      capture_output=True, text=True, timeout=10,
-  )
-  wt_count = sum(1 for ln in wt.stdout.splitlines() if ln.startswith("worktree "))
+  wt_out = _run_capture(["git", "-C", str(ROOT), "worktree", "list", "--porcelain"], 10)
+  wt_count = sum(1 for ln in wt_out.splitlines() if ln.startswith("worktree "))
   try:
     la1, la5, la15 = os.getloadavg()
   except OSError:

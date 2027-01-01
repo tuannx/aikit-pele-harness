@@ -35,7 +35,10 @@ INSTRUCTIONS = (
     "already have; (6) when a call errors, fix the argument or unit token the "
     "error names in ONE retry instead of resending the same arguments; (7) every "
     "calculator also accepts cases=[{...}, ...] to run several inputs in ONE "
-    "call - use it for catalog sweeps instead of one call per case."
+    "call - use it for catalog sweeps instead of one call per case; (8) match "
+    "the exact formula definitions in the task specification (e.g. gross "
+    "applied pressure q = P/(B*L) vs net pressure q - gamma*Df) rather than "
+    "altering them to fit a parameter name."
 )
 
 # Unit conversion tables grouped by physical dimension (to canonical SI base).
@@ -510,7 +513,10 @@ def eng_geotech_bearing(args):
 
 
 def eng_footing_settlement(args):
-  q_net = _nonneg(args["net_pressure_kPa"], "net_pressure_kPa")
+  raw_q = args.get("bearing_pressure_kPa")
+  if raw_q is None:
+    raw_q = args["net_pressure_kPa"]
+  q_net = _nonneg(raw_q, "bearing_pressure_kPa")
   B = _pos(args["width_B_m"], "width_B_m")
   nu = _nonneg(args["poisson_ratio"], "poisson_ratio")
   if nu > 0.5:
@@ -1054,11 +1060,30 @@ TOOL_DEFS = [
     },
     {
         "name": "eng_footing_settlement",
-        "description": "Immediate elastic settlement + multi-layer 1D NC/OC clay consolidation settlement and allowable check.",
+        "description": (
+            "Immediate elastic settlement s_e = q*B*(1-nu^2)*I_s/E_s + multi-layer 1D NC/OC clay "
+            "consolidation settlement and allowable check. Pass the exact contact pressure q defined "
+            "by the task formula (gross/applied q = P/(B*L) unless the task explicitly asks for "
+            "net pressure q - gamma*Df)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "net_pressure_kPa": {"type": "number"},
+                "bearing_pressure_kPa": {
+                    "type": "number",
+                    "description": (
+                        "Contact pressure q (kPa) used directly in s_e = q*B*(1-nu^2)*I_s/E_s. "
+                        "Use the exact q specified in the task (e.g. applied pressure P/(B*L); "
+                        "do NOT subtract gamma*Df unless the specification explicitly defines net pressure)."
+                    ),
+                },
+                "net_pressure_kPa": {
+                    "type": "number",
+                    "description": (
+                        "Backward-compatible alias for bearing_pressure_kPa. Pass the exact pressure q "
+                        "used in the task formula without subtracting gamma*Df unless requested."
+                    ),
+                },
                 "width_B_m": {"type": "number"},
                 "poisson_ratio": {"type": "number"},
                 "influence_factor_Is": {"type": "number", "description": "default 0.88."},
@@ -1082,7 +1107,7 @@ TOOL_DEFS = [
                 },
                 "allowable_settlement_mm": {"type": "number", "description": "default 25."},
             },
-            "required": ["net_pressure_kPa", "width_B_m", "poisson_ratio", "elastic_modulus_Es_kPa"],
+            "required": ["width_B_m", "poisson_ratio", "elastic_modulus_Es_kPa"],
         },
     },
     {

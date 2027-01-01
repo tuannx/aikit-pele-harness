@@ -130,6 +130,14 @@ class PathEquivalenceNotBasename(unittest.TestCase):
     self.assertIn("Budget checkpoint: 12 of 20", cm)
     self.assertIn("`b.md` is empty", cm)
 
+  def test_spec_detects_xlsx_formula_requirement(self):
+    s_yes = verify.spec_from_instruction(
+        "Write `output/calc.xlsx` with at least one Excel formula (`=SUM(...)`).", "/work")
+    self.assertTrue(s_yes["xlsx_formulas"])
+    s_no = verify.spec_from_instruction(
+        "Write `output/table.xlsx` with the raw tabulated sensor readings.", "/work")
+    self.assertFalse(s_no["xlsx_formulas"])
+
 
 if __name__ == "__main__":
   unittest.main()
