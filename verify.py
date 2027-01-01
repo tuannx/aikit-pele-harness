@@ -18,6 +18,12 @@ EXTS = "zip|md|pdf|xlsx|xls|docx|pptx|csv|json|py|ifc|txt|dxf|dwg|html|png|svg|y
 PATH_RE = re.compile(r"(?<![\w/.-])((?:/|output/)[\w./-]*?\.(?:%s))\b" % EXTS)
 NAME_RE = re.compile(r"`([\w.-]+\.(?:%s))`|\*\*`?([\w.-]+\.(?:%s))`?\*\*" % (EXTS, EXTS))
 OUTDIR_RE = re.compile(r"under `?(/?[\w./-]*output/?)`?")
+XLSX_FORMULA_RE = re.compile(
+    r"\b(?:excel|live|dynamic|spreadsheet)\s+formulas?"
+    r"|\buse\s+formulas?\b|\bwith\s+formulas?\b"
+    r"|=(?:SUM|MAX|MIN|AVERAGE|IF|VLOOKUP|INDEX|MATCH|SUMPRODUCT)\s*\(",
+    re.I,
+)
 ZIPLIKE = (".zip", ".xlsx", ".docx", ".pptx")
 # A readable office file is a ZIP that must also hold the standard OOXML parts.
 # This catches a valid ZIP renamed to .xlsx/.docx/.pptx.
@@ -74,7 +80,12 @@ def spec_from_instruction(text: str, workdir: str) -> dict:
   files = list(dict.fromkeys(files))
   if not files and not dirs and re.search(r"\boutput/", text):
     dirs = [posixpath.join(base, "output") + "/"]
-  return {"files": files, "dirs": list(dict.fromkeys(dirs)), "members": names[:40]}
+  return {
+      "files": files,
+      "dirs": list(dict.fromkeys(dirs)),
+      "members": names[:40],
+      "xlsx_formulas": bool(XLSX_FORMULA_RE.search(text)),
+  }
 
 
 CHECK_PY = r'''
@@ -127,20 +138,21 @@ for f in spec["files"]:
                                 ET.fromstring(z.read(name))
                         if f.endswith(".xlsx"):
                             found_errs = []
+                            has_formula = False
                             for wn in names:
                                 if wn.startswith("xl/worksheets/") and wn.endswith(".xml"):
                                     root = ET.fromstring(z.read(wn))
                                     for el in root.iter():
-                                        if el.tag.endswith("}v") or el.tag == "v":
+                                        if el.tag.endswith("}f") or el.tag == "f":
+                                            if (el.text or "").strip() or el.attrib.get("t"):
+                                                has_formula = True
+                                        elif el.tag.endswith("}v") or el.tag == "v":
                                             tv = (el.text or "").strip()
-                                            if tv in xl_errs:
+                                            if tv in xl_errs and len(found_errs) < 6:
                                                 found_errs.append(f"{os.path.basename(wn)}:{tv}")
-                                                if len(found_errs) >= 6:
-                                                    break
-                                if len(found_errs) >= 6:
-                                    break
                             if found_errs:
                                 r["xlsx_formula_errors"] = found_errs
+                            r["xlsx_has_formula"] = has_formula
                     r["xml_ok"] = True
                 except Exception as e:
                     r["xml_ok"] = False; r["xml_error"] = str(e)[:200]
@@ -221,6 +233,11 @@ async def check(session, spec: dict) -> list[str]:
     if f.endswith(".xlsx") and r.get("xlsx_formula_errors"):
       gaps.append(
           f"`{f}` has Excel formula errors: {', '.join(r['xlsx_formula_errors'])}"
+      )
+      continue
+    if f.endswith(".xlsx") and spec.get("xlsx_formulas") and not r.get("xlsx_has_formula"):
+      gaps.append(
+          f"`{f}` has no live Excel formulas (`=SUM(...)`, etc.); the task asks for formulas"
       )
       continue
     if f.endswith(".json") and r.get("json_ok") is False:

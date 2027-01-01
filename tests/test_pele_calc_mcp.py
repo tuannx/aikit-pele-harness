@@ -218,6 +218,47 @@ class PeleCalcMCPTests(unittest.TestCase):
     self.assertAlmostEqual(st_res["total_settlement_mm"], ref["total_settlement_mm"], places=4)
     self.assertEqual(st_res["settlement_ok"], ref["settlement_ok"])
 
+    # Preferred alias bearing_pressure_kPa matches identical values and supports 0.0 (falsy non-None)
+    st_alias = pele_calc_mcp.eng_footing_settlement({
+        "bearing_pressure_kPa": q_app,
+        "width_B_m": d["width_B_m"],
+        "poisson_ratio": s["poisson_ratio"],
+        "influence_factor_Is": s["influence_factor_Is"],
+        "elastic_modulus_Es_kPa": s["elastic_modulus_Es_kPa"],
+        "clay_layers": [d["clay_layer"]],
+        "allowable_settlement_mm": d["allowable_settlement_mm"],
+    })
+    self.assertAlmostEqual(st_alias["elastic_settlement_mm"], ref["elastic_settlement_mm"], places=6)
+    st_zero = pele_calc_mcp.eng_footing_settlement({
+        "bearing_pressure_kPa": 0.0,
+        "net_pressure_kPa": 999.0,
+        "width_B_m": d["width_B_m"],
+        "poisson_ratio": s["poisson_ratio"],
+        "elastic_modulus_Es_kPa": s["elastic_modulus_Es_kPa"],
+    })
+    self.assertEqual(st_zero["elastic_settlement_mm"], 0.0)
+    with self.assertRaises(KeyError):
+      pele_calc_mcp.eng_footing_settlement({
+          "width_B_m": 2.0,
+          "poisson_ratio": 0.3,
+          "elastic_modulus_Es_kPa": 20000.0,
+      })
+    # Exact boundary nu == 0.5 is valid; nu > 0.5 is rejected
+    st_nu_half = pele_calc_mcp.eng_footing_settlement({
+        "bearing_pressure_kPa": 100.0,
+        "width_B_m": 2.0,
+        "poisson_ratio": 0.5,
+        "elastic_modulus_Es_kPa": 20000.0,
+    })
+    self.assertGreater(st_nu_half["elastic_settlement_mm"], 0.0)
+    with self.assertRaises(ValueError):
+      pele_calc_mcp.eng_footing_settlement({
+          "bearing_pressure_kPa": 100.0,
+          "width_B_m": 2.0,
+          "poisson_ratio": 0.51,
+          "elastic_modulus_Es_kPa": 20000.0,
+      })
+
   def test_seismic_and_diaphragm_match_diaphragm_mini_reference(self):
     d = json.load(open(os.path.join(ROOT, "tasks", "diaphragm-mini", "data", "diaphragm.json")))
     ref = _load_grader("diaphragm-mini").reference()
