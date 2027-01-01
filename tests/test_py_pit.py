@@ -119,10 +119,42 @@ class PyPitTests(unittest.TestCase):
         ("2-00:30", 172830),
         ("1-02:03:04", 93784),
         ("00:00", 0),
+        ("-", 0),
+        ("1-", 0),
+        ("::", 0),
     ]
     for raw, expected in table:
       self.assertEqual(f(raw), expected, raw)
       self.assertIs(type(f(raw)), int, raw)
+
+  def test_vitals_monitor_parse_ps_lines_table(self):
+    """Table-driven killers for parse_ps_lines: 7-field width rule, pid/ppid field
+    indices, self/monitor skip, keyword filter and bad-row skip."""
+    import vitals_monitor  # noqa: E402
+    me = os.getpid()
+    header = "PID PPID PGID %CPU RSS ETIME COMMAND"
+    valid = " 101  1  101  0.5  2048  00:05  /repo/aikit-pele-harness/run_local.py"
+    rows = vitals_monitor.parse_ps_lines([
+        "",
+        "   ",
+        header,
+        valid,
+        " 102  1  102  0.5  2048  00:05  /bin/sleep 30",  # outside keyword filter
+        " 103  1  103  0.5",  # too few fields
+        " x 1 1 0.5 1024 00:01 /repo/aikit-pele-harness/run.py",  # non-int pid
+        f" {me} 1 {me} 1.0 1024 00:05 /repo/aikit-pele-harness/run_local.py",  # self pid
+        " 104 1 104 1.0 1024 00:05 /repo/aikit-pele-harness/vitals_monitor.py",  # monitor itself
+    ])
+    self.assertEqual(rows, [{
+        "pid": 101,
+        "ppid": 1,
+        "pgid": 101,
+        "cpu_pct": 0.5,
+        "rss_mb": 2.0,
+        "etime_s": 5,
+        "cmd": "/repo/aikit-pele-harness/run_local.py",
+    }])
+    self.assertNotIn(me, [r["pid"] for r in rows])
 
   def test_pele_deliverables_pit_triage_and_paired_summary(self):
     import zipfile
