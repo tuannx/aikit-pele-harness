@@ -519,6 +519,30 @@ def _raise_output_limit(body: bytes, max_output_tokens: int) -> bytes:
   return json.dumps({**data, "max_tokens": max_output_tokens}).encode("utf-8")
 
 
+def _shorten_stream_line(line: bytes) -> bytes:
+  """Drops what every streamed event repeats (ids, names, nulls).
+
+  alien-harness stops reading an answer after 16 MiB. At about 314 bytes per token that is 53,000 tokens.
+  """
+  if not line.startswith(b"data: {"):
+    return line
+  try:
+    event = json.loads(line[6:])
+  except ValueError:
+    return line
+  if not event.get("choices") and not event.get("usage"):
+    return line  # for example an error
+  for field in ("id", "object", "created", "system_fingerprint"):
+    event.pop(field, None)
+  for choice in event.get("choices") or []:
+    for part in (choice, choice.get("delta") or {}):
+      for field in [k for k, v in part.items() if v is None]:
+        del part[field]
+  if event.get("usage") is None:
+    event.pop("usage", None)
+  return b"data: " + json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
 @contextlib.contextmanager
 def _macos_tls_bridge_if_needed(provider: str, api_base: str, max_output_tokens: int = 0):
   """Loopback HTTPS bridge on macOS when alien's Linux-only CA paths are absent.
@@ -554,11 +578,12 @@ def _macos_tls_bridge_if_needed(provider: str, api_base: str, max_output_tokens:
         resp = conn.getresponse()
         self.send_response(resp.status)
         for hk, hv in resp.getheaders():
-          if hk.lower() not in ("transfer-encoding", "connection", "content-encoding"):
+          if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
             self.send_header(hk, hv)
         self.end_headers()
+        shorten = max_output_tokens and "text/event-stream" in (resp.getheader("Content-Type") or "")
         while True:
-          chunk = resp.read(4096)
+          chunk = _shorten_stream_line(resp.readline()) if shorten else resp.read(4096)
           if not chunk:
             break
           self.wfile.write(chunk)

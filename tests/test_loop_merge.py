@@ -468,6 +468,14 @@ class LoopMergeTests(unittest.TestCase):
     self.assertIn("LAST-LINE", sent[0])
     self.assertEqual(result, (False, "empty reviewer response (stop reason: length)"))
 
+  def test_a_reviewer_that_never_answers_rejects(self):
+    def reviewer(cmd, **kw):
+      raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+    with mock.patch.object(loop.proc_tree, "run", reviewer), \
+        mock.patch.object(loop.auto_improve, "_macos_tls_bridge_if_needed", lambda *a: contextlib.nullcontext("")):
+      result = loop.run_independent_review(self.wt, "r", ["a"], "+x", "", "deepseek", "m", "openai", "K")
+    self.assertEqual(result, (False, f"no reviewer response after {loop.REVIEW_TIMEOUT_S} s"))
+
   def test_the_pr_holds_exactly_what_was_checked(self):
     def commit(wt):
       (wt / "new.txt").write_text("new\n")

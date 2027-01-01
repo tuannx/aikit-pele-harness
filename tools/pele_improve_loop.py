@@ -94,7 +94,8 @@ AUTO_PIT_CASCADE = (
 AGENT_TIMEOUT_S = 900
 AGENT_WORK_S = 540  # after this, the feedback tool tells the agent to clean up and finish
 TIMED_OUT_COST_USD = 0.10  # alien-harness reports the cost only at the end; no finished round cost more
-AGENT_MAX_OUTPUT_TOKENS = 16_000
+AGENT_MAX_OUTPUT_TOKENS = 64_000
+REVIEW_TIMEOUT_S = 400  # 64,000 tokens take about 3 minutes
 PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
 
 
@@ -233,11 +234,14 @@ def run_independent_review(
         auto_improve._alien_harness_bin(), wt_dir, db,
         provider, model, api_dialect, eff_base, key_env,
     )
-    proc = proc_tree.run(
-        cmd,
-        input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-        timeout=180,
-    )
+    try:
+      proc = proc_tree.run(
+          cmd,
+          input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
+          timeout=REVIEW_TIMEOUT_S,
+      )
+    except subprocess.TimeoutExpired:
+      return False, f"no reviewer response after {REVIEW_TIMEOUT_S} s"
     for ev in _json_lines(proc.stdout):
       if ev.get("type") == "message_update":
         ame = ev.get("assistantMessageEvent") or {}

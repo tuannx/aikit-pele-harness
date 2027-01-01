@@ -27,6 +27,10 @@ bps without any MCP server, and 962 bps with `pele-calc` and `pit-flaky`, which 
 A round took about 3 times as long and cost about twice as much. The tool also tells the agent when its
 time is up, because an agent that is stopped in the middle leaves unfinished edits behind.
 
+Since that trial the output limit in the loop is 64,000 tokens per answer (DeepSeek allows 393,216). alien-harness
+reads at most 16 MiB of a streamed answer, about 53,000 tokens, so the macOS bridge in `tools/auto_improve.py` also
+drops the ids and empty fields that DeepSeek repeats for every token.
+
 ## Installed Specialized Skills
 
 Available both globally (`~/.gemini/config/skills/`) and natively inside `alien-harness`

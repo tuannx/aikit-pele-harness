@@ -131,15 +131,39 @@ class OutputLimitTests(unittest.TestCase):
       self.assertEqual(json.loads(auto_improve._raise_output_limit(body, limit)), expected)
     self.assertEqual(auto_improve._raise_output_limit(b"", 16000), b"")
 
-  def test_the_bridge_sends_the_raised_limit(self):
+  def test_only_what_every_event_repeats_is_dropped(self):
+    def event(delta, finish=None, **more):
+      return b"data: " + json.dumps({
+          "id": "i" * 36, "object": "chat.completion.chunk", "created": 1, "model": "m", "system_fingerprint": "f" * 32,
+          "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": finish}], "usage": None, **more}).encode() + b"\n"
+    call = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "edit", "arguments": "{}"}}]}
+    usage = {"completion_tokens": 7}
+    for line, choices, rest in (
+        (event({"content": None, "reasoning_content": " \u1ebf"}), [{"index": 0, "delta": {"reasoning_content": " \u1ebf"}}], {}),
+        (event(call), [{"index": 0, "delta": call}], {}),
+        (event({"content": ""}, "length", usage=usage), [{"index": 0, "delta": {"content": ""}, "finish_reason": "length"}], {"usage": usage}),
+        (event({}, choices=[], usage=usage), [], {"usage": usage}),
+    ):
+      short = auto_improve._shorten_stream_line(line)
+      self.assertTrue(short.startswith(b"data: {") and short.endswith(b"}\n"), short)
+      self.assertEqual(json.loads(short[6:]), {"model": "m", "choices": choices, **rest})
+    # 64,000 tokens have to fit into the 16 MiB that alien-harness reads.
+    self.assertLess(len(auto_improve._shorten_stream_line(event({"content": None, "reasoning_content": " word"}))) * 64_000, 16 << 20)
+    for line in (b"\n", b"data: [DONE]\n", b": keep-alive\n", b"data: {broken\n", b'data: {"id":"1","error":{"message":"x"}}\n', b""):
+      self.assertEqual(auto_improve._shorten_stream_line(line), line)
+
+  def test_the_bridge_raises_the_limit_and_shortens_the_answer(self):
     seen = []
+    long = b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n'
 
     class Api(BaseHTTPRequestHandler):
       def do_POST(self):  # noqa: N802
         seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Content-Length", str(len(long) + 15))
         self.end_headers()
-        self.wfile.write(b"ok")
+        self.wfile.write(long + b"\ndata: [DONE]\n")
 
       def log_message(self, *a):
         pass
@@ -156,7 +180,7 @@ class OutputLimitTests(unittest.TestCase):
       client = connect("127.0.0.1", int(base.rpartition(":")[2]), timeout=10)
       self.addCleanup(client.close)
       client.request("POST", "/v1/chat", body=b'{"max_tokens":4096}')
-      self.assertEqual(client.getresponse().read(), b"ok")
+      self.assertEqual(client.getresponse().read(), b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n')
     self.assertEqual(seen, [{"max_tokens": 16000}])
 
 
