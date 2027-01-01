@@ -264,11 +264,14 @@ def _ask_read_only(
 
 
 def _failed_in_a_row(ledger_path: Path, target: str) -> list[str]:
-  """Why the last rounds on `target` were discarded, back to the last one that was kept. Includes earlier runs."""
+  """Why the last rounds on `target` failed, back to the last success. Includes earlier runs and changes that CI refused."""
   reasons = []
   for entry in _json_lines(ledger_path.read_text(encoding="utf-8", errors="replace")):
     if entry.get("round") and entry.get("py_pit_target") == target:
-      reasons = [] if entry.get("kept") else [*reasons, f"{entry.get('role')}: {entry.get('reason')}"[:300]]
+      note = str(entry.get("merge_note") or "")
+      refused = note.startswith("not merged")
+      failed = refused or not entry.get("kept")
+      reasons = [*reasons, f"{entry.get('role')}: {note if refused else entry.get('reason')}"[:300]] if failed else []
   return reasons
 
 
@@ -299,8 +302,8 @@ def run_independent_review(
       "3. Clean, minimal, maintainable diff.\n"
       "4. Tests check behaviour. Reject any test that only compares source text or that would pass with broken code.\n\n"
       f"```diff\n{diff_patch}\n```\n\n"
-      + (f"A red and a blue team looked at it separately. Both can be wrong: check each point yourself, and block only "
-         f"for a problem that you have confirmed.\n{team_notes}\n\n" if team_notes else "") +
+      + (f"A red and a blue team looked at it separately. Both can be wrong: check each point yourself and do not "
+         f"decide because of a point that you could not confirm. Your criteria above stay the same.\n{team_notes}\n\n" if team_notes else "") +
       "Respond ONLY with a single JSON object (no extra prose):\n"
       '{"verdict": "APPROVE" or "REQUEST_CHANGES", "summary": "<1 sentence>", "blocking_issues": []}'
   )
@@ -1019,7 +1022,7 @@ def main(argv=None):
                 f"- **Changed files:** `{', '.join(changed)}`\n"
                 f"- **Deterministic gate (`pre_push_gate --full`):** PASS (0 violations)\n"
                 f"- **Independent read-only reviewer:** `APPROVE` — {review_summary or 'n/a'}\n"
-                f"- **Red and blue team:** {'asked before the plan and the commit' if use_teams else 'not needed'}\n"
+                f"- **Red and blue team:** {'asked before the ' + ' and the '.join(teams) if teams else 'not asked'}\n"
             )
             merged, pushed, pr_url, merge_note = _pr_and_merge_to_main(
                 branch, sha, wt_dir, remote, args.pr_merge_repo, commit_title, pr_body,

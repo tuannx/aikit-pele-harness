@@ -44,14 +44,15 @@ it; the red team works out how it fails and attacks it.
 
 | `--red-blue` | When they are asked |
 |---|---|
-| `stuck` (default) | when the last 3 rounds on the target were discarded, also across runs |
+| `stuck` (default) | when the last 3 rounds on the target were discarded or refused by CI, also across runs |
 | `always` | in every round |
 | `off` | never |
 
 They are isolated: each is a new read-only session that gets only facts (survivors, reasons of the failed rounds, the
 diff), never what the main agent or the other team thought. Only up to 5 short points per team go back, to the agent
 before the plan and to the independent reviewer before the commit. They cannot approve or reject anything, and an
-unusable answer changes nothing. Their cost counts towards `--max-spend-usd`. With `--no-review` nobody would weigh
+unusable answer changes nothing. Their cost counts towards `--max-spend-usd`, which is checked
+between rounds: one round can go over it. With `--no-review` nobody would weigh
 their points at the release, so they are asked only before the plan.
 
 ## Installed Specialized Skills

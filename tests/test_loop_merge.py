@@ -285,6 +285,29 @@ class LoopMergeTests(unittest.TestCase):
         self.assertEqual(sorted(entry["red_blue"]), ["plan", "release"] if expected == 5 else [])
         self.assertAlmostEqual(entry["spend_usd_est"], self.agent_cost + 0.01 * (expected - 1))
         self.assertTrue(entry["kept"])
+        self.assertRegex(entry["branch"], r"-\d{8}-\d{6}-\d{6}$")  # unique also within one second
+
+  def test_changes_that_ci_refuses_count_as_failed(self):
+    ledger = self.root / "l.jsonl"
+    row = {"round": 1, "py_pit_target": "verify.py", "kept": True, "role": "r", "reason": "improved"}
+    refused = {**row, "merge_note": "not merged, PR closed: CI failed"}
+    for last, expected in (([refused] * 2, ["r: not merged, PR closed: CI failed"] * 2), ([refused, {**row, "merge_note": "PR merged"}], []),
+                           ([refused, row], [])):
+      ledger.write_text("".join(json.dumps(r) + "\n" for r in [row, *last]))
+      self.assertEqual(loop._failed_in_a_row(ledger, "verify.py"), expected)
+
+  def test_the_cost_of_a_read_only_session_is_reported(self):
+    usage = json.dumps({"type": "message_end", "message": {"usage": {"cost": {"total": 0.02}}, "stopReason": "stop"}})
+    said = json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "content": "hello"}})
+    answers = [subprocess.CompletedProcess([], 0, f"{said}\n{usage}\n", ""), subprocess.TimeoutExpired("agent", 1)]
+    ai = loop.auto_improve
+    with mock.patch.object(loop.proc_tree, "run", side_effect=answers), mock.patch.object(ai, "_alien_harness_bin", lambda: "agent"), \
+        mock.patch.object(ai, "_macos_tls_bridge_if_needed", lambda *a: contextlib.nullcontext("http://localhost")):
+      self.assertEqual(loop._ask_read_only(self.wt, "q", "deepseek", "m", "openai", "K"), ("hello", "", 0.02))
+      reply, problem, cost = loop._ask_read_only(self.wt, "q", "deepseek", "m", "openai", "K")
+    self.assertEqual(reply, "")
+    self.assertIn("no reviewer response", problem)
+    self.assertGreater(cost, 0.1)
 
   def test_the_teams_see_neither_each_other_nor_the_main_agent(self):
     asked, entry = self._with_teams("stuck", 3)
@@ -304,7 +327,7 @@ class LoopMergeTests(unittest.TestCase):
   def test_an_unusable_answer_of_a_team_gives_no_points(self):
     for reply, points in (
         ('```json\n{"points": ["a\\n b", "", 3, "c"]}\n```', ["a b", "c"]), ('{"points": []}', []), ('{"points": "abc"}', []),
-        ('{"other": 1}', []), ("no json", []), ("} {", []), ("", []),
+        ('{"other": 1}', []), ("no json", []), ('{"points": ' + "[" * 200_000 + "]" * 200_000 + "}", []), ("} {", []), ("", []),
         (json.dumps({"points": ["x" * 999] * 9}), ["x" * red_blue.MAX_POINT_CHARS] * red_blue.MAX_POINTS),
     ):
       self.assertEqual(red_blue.parse_points(reply), points, reply[:40])
@@ -359,7 +382,7 @@ class LoopMergeTests(unittest.TestCase):
     check = loop.auto_improve.check_verifier_taint
     for name in ("tools/pit_guard/x", ".github/x", ".githooks/x", ".arcade-attest/new.json", ".alien-harness/x", ".agents/hooks.json",
                  ".gitleaks.toml", ".gitleaksignore", "tools/ruff.toml", ".ruff.toml", "pyproject.toml", ".gitattributes",
-                 "tools/pele_improve_loop.py", "tools/auto_improve.py", "tools/pit_mcp.py", "AGENTS.md", ".alien-harness.sexp"):
+                 "tools/pele_improve_loop.py", "tools/auto_improve.py", "tools/pit_mcp.py", "tools/red_blue.py", "AGENTS.md", ".alien-harness.sexp"):
       with self.subTest(name=name):
         self.assertEqual(check([name]), [f"taint: edited protected file {name}"])
     self.assertEqual(check(["verify.py", "tools/pre_push_gate.py", "tests/test_x.py"]), [])

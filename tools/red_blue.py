@@ -34,7 +34,7 @@ def parse_points(reply: str) -> list[str]:
   """The team's conclusions, cut to a fixed size. An unusable reply gives none."""
   try:
     points = json.loads(reply[reply.index("{"):reply.rindex("}") + 1])["points"]
-  except (ValueError, KeyError, TypeError):
+  except (ValueError, KeyError, TypeError, RecursionError):
     return []
   return [" ".join(p.split())[:MAX_POINT_CHARS] for p in points if isinstance(p, str) and p.strip()][:MAX_POINTS] \
       if isinstance(points, list) else []
