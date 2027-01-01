@@ -1413,10 +1413,92 @@ class PyPitRunSuiteBehaviourTests(unittest.TestCase):
       self.assertEqual(rep["baseline_status"], "PASS")
       self.assertEqual((rep["killed"], rep["survived"], rep["flaky"]), (0, 0, 1))
       self.assertEqual(rep["verdict"], "warn")
+      self.assertEqual(rep["survivors"], [])
+      self.assertEqual(rep["score_bps"], 0)
       self.assertEqual(
           [(r["runs"], r["stability"], r["status"]) for r in rep["mutants"]],
           [(["KILLED", "SURVIVED"], "FLAKY_SUSPECT", "KILLED")],
       )
+
+  def test_jobs_scales_worker_pool_to_mutant_count(self):
+    import concurrent.futures
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+      repo = Path(d) / "repo"
+      repo.mkdir()
+      (repo / "calc.py").write_text(
+          "def f(x):\n  return x + 1\n\ndef g(y):\n  return y * 2\n", encoding="utf-8")
+      real = concurrent.futures.ThreadPoolExecutor
+      seen = []
+
+      def spy(*a, **kw):
+        seen.append(kw.get("max_workers", a[0] if a else None))
+        return real(*a, **kw)
+
+      with mock.patch.object(py_pit.concurrent.futures, "ThreadPoolExecutor", spy):
+        rep = py_pit.run_mutation_suite(repo, "calc.py", f"{sys.executable} -c pass", jobs=3, k_runs=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual(rep["total"], 3)
+      # jobs=3 with 3 mutants means 3 workers; the pool is never wider than the mutant list.
+      self.assertEqual(seen, [min(3, rep["total"])])
+      # Every mutant survives: 0 bps / 0.0 %, and the survivor list is exactly the mutant list.
+      self.assertEqual((rep["killed"], rep["timeout"], rep["survived"], rep["flaky"]), (0, 0, 3, 0))
+      self.assertEqual(rep["score_bps"], 0)
+      self.assertEqual(rep["score_pct"], 0.0)
+      self.assertEqual(rep["verdict"], "pass")
+      self.assertEqual(rep["flaky_mutants"], [])
+      self.assertEqual([s["id"] for s in rep["survivors"]], [m["id"] for m in rep["mutants"]])
+
+  def test_elapsed_s_on_passing_suite_is_elapsed_not_clock_sum(self):
+    import types
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._mini_repo(d)
+      fake_time = types.SimpleNamespace(monotonic=iter([1000.0, 1000.5]).__next__)
+      with mock.patch.object(py_pit, "time", fake_time):
+        rep = py_pit.run_mutation_suite(
+            repo, "calc.py", f"{sys.executable} -c pass", jobs=1, k_runs=1, max_mutants=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual((rep["total"], rep["survived"]), (1, 1))
+      self.assertEqual(rep["elapsed_s"], 0.5)
+
+  def test_timeout_mutants_are_counted_and_scored_as_killed(self):
+    with tempfile.TemporaryDirectory() as d:
+      repo = self._mini_repo(d)
+      (repo / "runner.py").write_text(
+          "import sys, time\n"
+          "import calc\n"
+          "if calc.f(3) != 4:\n"
+          "  time.sleep(30)\n"
+          "sys.exit(0)\n",
+          encoding="utf-8",
+      )
+      rep = py_pit.run_mutation_suite(
+          repo, "calc.py", f"{sys.executable} runner.py",
+          jobs=1, timeout_sec=1.0, max_mutants=1, k_runs=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual(
+          (rep["total"], rep["killed"], rep["timeout"], rep["survived"], rep["flaky"]),
+          (1, 0, 1, 0, 0),
+      )
+      self.assertEqual(
+          [(r["stability"], r["status"]) for r in rep["mutants"]],
+          [("KILLED_CONFIRMED", "TIMEOUT")],
+      )
+      self.assertEqual(rep["survivors"], [])
+      self.assertEqual((rep["score_bps"], rep["score_pct"], rep["verdict"]), (10000, 100.0, "pass"))
+
+  def test_no_mutants_reports_full_score_and_no_survivors(self):
+    with tempfile.TemporaryDirectory() as d:
+      repo = Path(d) / "repo"
+      repo.mkdir()
+      (repo / "noop.py").write_text('"""doc."""\n', encoding="utf-8")
+      rep = py_pit.run_mutation_suite(
+          repo, "noop.py", f"{sys.executable} -c pass", jobs=1, k_runs=1)
+      self.assertEqual(rep["baseline_status"], "PASS")
+      self.assertEqual(rep["total"], 0)
+      self.assertEqual((rep["score_bps"], rep["score_pct"]), (10000, 100.0))
+      self.assertEqual((rep["survivors"], rep["flaky_mutants"], rep["verdict"]), ([], [], "pass"))
 
 
 if __name__ == "__main__":
