@@ -95,6 +95,7 @@ AGENT_TIMEOUT_S = 900
 AGENT_WORK_S = 540  # after this, the feedback tool tells the agent to clean up and finish
 TIMED_OUT_COST_USD = 0.40  # alien-harness reports the cost only at the end; 900 s are enough for about 5 of the longest answers
 AGENT_MAX_OUTPUT_TOKENS = 64_000
+GATE_TIMEOUT_S = 300  # about a minute, more on a busy computer
 REVIEW_TIMEOUT_S = 400  # 64,000 tokens take about 3 minutes
 PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
 
@@ -646,10 +647,14 @@ def measure_worktree(
 ) -> dict:
   """Measures deterministic gates, py_pit(pit_target), and optional live PELE public bench."""
   py = str(ROOT / ".venv" / "bin" / "python") if (ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
-  gate_rc = 0 if skip_gate else proc_tree.run(
-      [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
-      cwd=str(repo_dir), timeout=120,
-  ).returncode
+  try:
+    gate_rc = 0 if skip_gate else proc_tree.run(
+        [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
+        cwd=str(repo_dir), timeout=GATE_TIMEOUT_S,
+    ).returncode
+  except subprocess.TimeoutExpired:
+    print(f"[pele-loop] the gate did not finish in {GATE_TIMEOUT_S} s", file=sys.stderr, flush=True)
+    gate_rc = 124
   target_rel = pit_target if pit_target in PIT_TARGETS else "verify.py"
   pyp = py_pit.run_mutation_suite(
       repo_root=repo_dir,

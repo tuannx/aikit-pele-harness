@@ -469,6 +469,13 @@ class LoopMergeTests(unittest.TestCase):
     self.assertIn("LAST-LINE", sent[0])
     self.assertEqual(result, (False, "empty reviewer response (stop reason: length)"))
 
+  def test_a_gate_that_does_not_finish_fails(self):
+    def gate(cmd, **kw):
+      raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+    score = {"score_bps": 9000, "baseline_status": "PASS", "killed": 9, "survived": 1, "flaky": 0}
+    with mock.patch.object(loop.proc_tree, "run", gate), mock.patch.object(loop.py_pit, "run_mutation_suite", return_value=score):
+      self.assertFalse(loop.measure_worktree(self.wt, False, "m", ())["gate_ok"])
+
   def test_a_reviewer_that_never_answers_rejects(self):
     def reviewer(cmd, **kw):
       raise subprocess.TimeoutExpired(cmd, kw["timeout"])
