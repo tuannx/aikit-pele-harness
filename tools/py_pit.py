@@ -158,6 +158,11 @@ def _collect_mutant_sites(source: str, max_mutants: int = 0, lines_filter=None):
   return mutants
 
 
+def site_key(result: dict) -> tuple:
+  """Names a mutant by its place and kind, from an entry of a report."""
+  return result["line"], result["col"], result["kind"], result["description"]
+
+
 def _copy_repo_for_worker(repo_root: Path, dest: Path):
   ignore = shutil.ignore_patterns(
       ".git", ".venv", "__pycache__", "runs", "artifacts", "build", ".alien-worktrees",
@@ -243,10 +248,16 @@ def run_mutation_suite(
     max_mutants: int = 0,
     k_runs: int = 1,
     lines_filter=None,
+    only: set | None = None,
+    deadline: float | None = None,
 ) -> dict:
+  """Scores the tests. `only` limits the run to these mutants (see `site_key`). No mutant is started
+  after `deadline` (time.monotonic()); those left are listed as `unchecked` and not scored."""
   target_abs = (repo_root / target_rel).resolve()
   source = target_abs.read_text(encoding="utf-8")
   mutants = _collect_mutant_sites(source, max_mutants=max_mutants, lines_filter=lines_filter)
+  if only is not None:
+    mutants = [m for m in mutants if (m.line, m.col, m.kind, m.description) in only]
 
   started = time.monotonic()
   with tempfile.TemporaryDirectory(prefix="py-pit-base-") as base_tmp:
@@ -281,7 +292,7 @@ def run_mutation_suite(
       _copy_repo_for_worker(repo_root, wdir)
       wtarget = wdir / target_rel
       for m in chunk:
-        if stop.is_set():
+        if stop.is_set() or (deadline is not None and time.monotonic() >= deadline):
           break
         wtarget.write_text(m.mutated_source, encoding="utf-8")
         statuses = [_run_test_cmd(wdir, test_cmd, timeout_sec) for _ in range(max(1, k_runs))]
@@ -311,6 +322,7 @@ def run_mutation_suite(
       raise
   results.sort(key=lambda r: r["id"])
 
+  done = {r["id"] for r in results}
   killed = sum(1 for r in results if r["stability"] == "KILLED_CONFIRMED" and r["status"] == "KILLED")
   timeout = sum(1 for r in results if r["stability"] == "KILLED_CONFIRMED" and r["status"] == "TIMEOUT")
   survived = sum(1 for r in results if r["stability"] == "SURVIVED_CONFIRMED")
@@ -333,6 +345,8 @@ def run_mutation_suite(
       "elapsed_s": round(time.monotonic() - started, 3),
       "survivors": [r for r in results if r["stability"] == "SURVIVED_CONFIRMED"],
       "flaky_mutants": [r for r in results if r["stability"] == "FLAKY_SUSPECT"],
+      "unchecked": [{"line": m.line, "col": m.col, "kind": m.kind, "description": m.description}
+                    for m in mutants if m.mutant_id not in done],
       "mutants": results,
   }
 

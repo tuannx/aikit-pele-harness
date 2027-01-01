@@ -96,9 +96,13 @@ def classify_runaway(
     max_pit_worker_s: int = 90,
     max_cpu_pct: float = 85.0,
     max_high_cpu_s: int = 45,
-    max_harness_s: int = 540,
+    max_harness_s: int = 960,
+    max_suite_s: int = 360,
 ) -> str | None:
-  """Returns a kill reason string if `proc` is an orphan/runaway PELE worker, else None."""
+  """Returns a kill reason string if `proc` is an orphan/runaway PELE worker, else None.
+
+  The last two limits must stay above AGENT_TIMEOUT_S and GATE_TIMEOUT_S of pele_improve_loop.py.
+  """
   cmd = proc.get("cmd", "")
   ppid = int(proc.get("ppid", 0))
   etime_s = int(proc.get("etime_s", 0))
@@ -112,6 +116,8 @@ def classify_runaway(
   if is_pit_child:
     if ppid == 1:
       return f"orphan py_pit/unittest worker (ppid=1, cpu={cpu:.1f}%, etime={etime_s}s)"
+    if "-m unittest discover" in cmd:  # the complete suite of the gate
+      return f"stuck test suite (etime={etime_s}s >= {max_suite_s}s, cpu={cpu:.1f}%)" if etime_s >= max_suite_s else None
     if etime_s >= max_pit_worker_s:
       return f"runaway py_pit/unittest worker (etime={etime_s}s >= {max_pit_worker_s}s, cpu={cpu:.1f}%)"
     if cpu >= max_cpu_pct and etime_s >= max_high_cpu_s:

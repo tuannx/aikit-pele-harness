@@ -5,7 +5,7 @@
 
 Combines:
 - TTHE 3-role evolution (conservative-repair / independent-exploration / adversarial-audit)
-- alien-harness live RPC in isolated git worktrees (with macOS loopback TLS bridge + dual MCP)
+- alien-harness live RPC in isolated git worktrees (with macOS loopback TLS bridge + the pit_mcp feedback tool)
 - alienlang/alien 5-round empirical short-circuit + pre_push_gate + codegraph 0-new-smells
 - alien-pit (>= 9000 bps, 0 unviable) + py_pit (verify.py mutation ratchet)
 - Optional live DeepSeek paired PELE runs on public synthetic tasks (beam-mini, footing-mini, diaphragm-mini)
@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import auto_improve  # noqa: E402
 import colab_batch  # noqa: E402
+import pit_mcp  # noqa: E402
 import pit_triage  # noqa: E402
 import proc_tree  # noqa: E402
 import py_pit  # noqa: E402
@@ -90,7 +91,85 @@ AUTO_PIT_CASCADE = (
     "tools/run_paired_bench.py",
     "tools/vitals_monitor.py",
 )
+AGENT_TIMEOUT_S = 900
+AGENT_WORK_S = 540  # after this, the feedback tool tells the agent to clean up and finish
+TIMED_OUT_COST_USD = 0.40  # alien-harness reports the cost only at the end; 900 s are enough for about 5 of the longest answers
+AGENT_MAX_OUTPUT_TOKENS = 64_000
+GATE_TIMEOUT_S = 300  # about a minute, more on a busy computer
+REVIEW_TIMEOUT_S = 400  # 64,000 tokens take about 3 minutes
 PIT_CACHE_PATH = ROOT / "runs" / "improve" / "pit_cache.json"
+
+
+def _test_cmd(target_rel: str) -> str:
+  return f"{auto_improve._python_bin()} -m unittest {PIT_TARGETS[target_rel]}"
+
+
+def _max_mutants(target_rel: str) -> int:
+  return 0 if target_rel == "verify.py" else 120
+
+
+# The agent's tests run here before its changes are recorded, so they must not leave anything behind. This stops
+# accidents and simple tricks; it is not a wall against code that looks for a way out. proc_tree.py needs `ps`, which
+# is setuid and therefore cannot start inside a sandbox.
+FEEDBACK_SANDBOX = """(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath "{tmp}") (subpath "/dev"))
+(deny file-read* {secrets})
+(deny signal)
+(allow signal (target same-sandbox))
+(allow process-exec (literal "/bin/ps") (with no-sandbox))
+(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/usr/bin/security"))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
+(deny network*)
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+"""
+
+
+def _feedback_sandbox_cmd(config_dir: str) -> str:
+  """Prefix that keeps pit_mcp.py and the tests it runs in one temporary folder and off the network (macOS only)."""
+  if sys.platform != "darwin":
+    return ""
+  profile = Path(config_dir) / "pit_mcp.sb"
+  tmp = Path(config_dir).resolve() / "tmp"
+  tmp.mkdir()
+  secrets = " ".join(f'(subpath "{Path.home() / d}")' for d in (".config/aikit-pele", ".config/gh", ".ssh"))
+  profile.write_text(FEEDBACK_SANDBOX.format(tmp=tmp, secrets=secrets), encoding="utf-8")
+  return f"/usr/bin/env TMPDIR={tmp} /usr/bin/sandbox-exec -f {profile} "
+
+
+def _feedback_mcp_args(config_dir: str, wt_dir: Path, baseline: dict) -> list[str]:
+  """Attaches pit_mcp.py, so that the agent can see which mutants its tests still miss."""
+  target = baseline["py_pit_target"]
+  config = Path(config_dir) / "pit_mcp.json"
+  config.write_text(json.dumps({
+      "worktree": str(wt_dir), "target": target, "test_cmd": _test_cmd(target),
+      "max_mutants": _max_mutants(target), "survivors": baseline["py_pit_survivors"],
+      "work_s": AGENT_WORK_S,
+  }), encoding="utf-8")
+  return [
+      "--mcp-timeout-ms", str(pit_mcp.CALL_TIMEOUT_MS), "--mcp-env", "PATH", "--mcp-env", "HOME",
+      "--mcp-stdio", f"py-pit={_feedback_sandbox_cmd(config_dir)}{auto_improve._python_bin()} {ROOT / 'tools' / 'pit_mcp.py'} {config}",
+  ]
+
+
+def _json_lines(text: str | bytes) -> list[dict]:
+  events = []
+  for line in (text.decode("utf-8", "replace") if isinstance(text, bytes) else text).splitlines():
+    try:
+      event = json.loads(line)
+    except ValueError:
+      continue
+    if isinstance(event, dict):
+      events.append(event)
+  return events
+
+
+def _agent_cost_usd(events: list[dict]) -> float:
+  """What alien-harness reports for its model calls."""
+  usages = [(e.get("message") or {}).get("usage") or {} for e in events if e.get("type") == "message_end"]
+  return sum(float((u.get("cost") or {}).get("total") or 0) for u in usages)
 
 
 def _pit_fingerprint(repo_dir: Path, target_rel: str) -> str:
@@ -181,26 +260,29 @@ def run_independent_review(
       "Respond ONLY with a single JSON object (no extra prose):\n"
       '{"verdict": "APPROVE" or "REQUEST_CHANGES", "summary": "<1 sentence>", "blocking_issues": []}'
   )
-  reply = ""
-  with tempfile.TemporaryDirectory(prefix="pele-review-db-") as db, auto_improve._macos_tls_bridge_if_needed(provider, "") as eff_base:
+  reply = stop_reason = ""
+  with tempfile.TemporaryDirectory(prefix="pele-review-db-") as db, auto_improve._macos_tls_bridge_if_needed(provider, "", AGENT_MAX_OUTPUT_TOKENS) as eff_base:
     cmd = auto_improve.build_alien_harness_reviewer_cmd(
         auto_improve._alien_harness_bin(), wt_dir, db,
         provider, model, api_dialect, eff_base, key_env,
     )
-    proc = proc_tree.run(
-        cmd,
-        input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-        timeout=180,
-    )
-    for ln in proc.stdout.splitlines():
-      try:
-        ev = json.loads(ln)
-      except ValueError:
-        continue
+    try:
+      proc = proc_tree.run(
+          cmd,
+          input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
+          timeout=REVIEW_TIMEOUT_S,
+      )
+    except subprocess.TimeoutExpired:
+      return False, f"no reviewer response after {REVIEW_TIMEOUT_S} s"
+    for ev in _json_lines(proc.stdout):
       if ev.get("type") == "message_update":
         ame = ev.get("assistantMessageEvent") or {}
         if ame.get("type") == "text_end":
           reply = str(ame.get("content", ""))
+      elif ev.get("type") == "message_end":
+        stop_reason = (ev.get("message") or {}).get("stopReason") or ""
+  if not reply.strip():
+    return False, f"empty reviewer response (stop reason: {stop_reason or 'unknown'})"
   return parse_review_verdict(reply)
 
 
@@ -514,7 +596,10 @@ def build_hypothesis_prompt(role: str, round_idx: int, baseline: dict, failed_no
       "4. Tests must check behaviour. NEVER read the source file of the module under test (open, read_text, inspect.getsource): "
       "the round is rejected. If no test can tell a mutant from the original, leave it alive.\n"
       "5. Do NOT emit a planning-only message; immediately invoke tools (`read`, `edit`, `bash`) "
-      "until you have modified at least one file with `edit` and confirmed tests + ruff pass."
+      "until you have modified at least one file with `edit` and confirmed tests + ruff pass.\n"
+      "6. After each edit, call the MCP tool `surviving_mutants` to see which mutants your tests still miss "
+      "(all of them, not only those above). Continue until none is left that a behavioural test can catch, or until it says "
+      "that time is up. Leave no helper files behind."
   )
 
 
@@ -569,19 +654,22 @@ def measure_worktree(
 ) -> dict:
   """Measures deterministic gates, py_pit(pit_target), and optional live PELE public bench."""
   py = str(ROOT / ".venv" / "bin" / "python") if (ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
-  gate_rc = 0 if skip_gate else proc_tree.run(
-      [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
-      cwd=str(repo_dir), timeout=120,
-  ).returncode
+  try:
+    gate_rc = 0 if skip_gate else proc_tree.run(
+        [py, str(repo_dir / "tools" / "pre_push_gate.py"), "--full", "--base", "main"],
+        cwd=str(repo_dir), timeout=GATE_TIMEOUT_S,
+    ).returncode
+  except subprocess.TimeoutExpired:
+    print(f"[pele-loop] the gate did not finish in {GATE_TIMEOUT_S} s", file=sys.stderr, flush=True)
+    gate_rc = 124
   target_rel = pit_target if pit_target in PIT_TARGETS else "verify.py"
-  test_files = PIT_TARGETS[target_rel]
   pyp = py_pit.run_mutation_suite(
       repo_root=repo_dir,
       target_rel=target_rel,
-      test_cmd=f"{py} -m unittest {test_files}",
+      test_cmd=_test_cmd(target_rel),
       jobs=2,
       timeout_sec=20.0,
-      max_mutants=0 if target_rel == "verify.py" else 120,
+      max_mutants=_max_mutants(target_rel),
       k_runs=1,
   )
   out = {
@@ -750,6 +838,9 @@ def main(argv=None):
     if killed:
       print(f"[pele-loop] STOPPED before round {r_idx} by kill switch ({why})")
       break
+    if not args.live_bench and baseline["py_pit_bps"] >= 10000:
+      print(f"[pele-loop] STOPPED before round {r_idx}: {pit_target} is saturated at 10000 bps; the next run takes another target")
+      break
     if spend_usd >= args.max_spend_usd:
       print(f"[pele-loop] STOPPED before round {r_idx}: spend ${spend_usd:.4f} >= ceiling ${args.max_spend_usd:.2f}")
       break
@@ -787,27 +878,33 @@ def main(argv=None):
     agent_tools = 0
     try:
       prompt = build_hypothesis_prompt(role, r_idx, baseline, failed_notes)
-      with tempfile.TemporaryDirectory(prefix="pele-loop-db-") as db, auto_improve._macos_tls_bridge_if_needed(args.provider, "") as eff_base:
+      with tempfile.TemporaryDirectory(prefix="pele-loop-db-") as db, \
+          tempfile.TemporaryDirectory(prefix="pele-loop-mcp-", ignore_cleanup_errors=True) as mcp_dir, \
+          auto_improve._macos_tls_bridge_if_needed(args.provider, "", AGENT_MAX_OUTPUT_TOKENS) as eff_base:
         cmd = auto_improve.build_alien_harness_live_cmd(
             auto_improve._alien_harness_bin(), wt_dir, db,
             args.provider, args.model, args.api_dialect, eff_base, key_env,
+            _feedback_mcp_args(mcp_dir, wt_dir, baseline),
         )
-        proc = proc_tree.run(
-            cmd,
-            input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
-            timeout=420,
-        )
-        for ln in proc.stdout.splitlines():
-          try:
-            ev = json.loads(ln)
-          except ValueError:
-            continue
-          if ev.get("type") == "tool_execution_start":
-            agent_tools += 1
-          elif ev.get("type") == "message_update":
-            ame = ev.get("assistantMessageEvent") or {}
-            if ame.get("type") == "text_end":
-              agent_reply = str(ame.get("content", ""))[:240]
+        try:
+          stdout = proc_tree.run(
+              cmd,
+              input=json.dumps({"type": "prompt", "message": prompt}) + "\n",
+              timeout=AGENT_TIMEOUT_S,
+          ).stdout
+        except subprocess.TimeoutExpired as exc:  # judge what it has finished so far
+          print(f"[pele-loop] round {r_idx}: agent stopped after {AGENT_TIMEOUT_S} s", file=sys.stderr, flush=True)
+          stdout = exc.stdout or ""
+          spend_usd += TIMED_OUT_COST_USD
+      events = _json_lines(stdout)
+      spend_usd += _agent_cost_usd(events)
+      for ev in events:
+        if ev.get("type") == "tool_execution_start":
+          agent_tools += 1
+        elif ev.get("type") == "message_update":
+          ame = ev.get("assistantMessageEvent") or {}
+          if ame.get("type") == "text_end":
+            agent_reply = str(ame.get("content", ""))[:240]
       no_snapshot = ""
       try:
         changed, diff_patch, tree = auto_improve.collect_changes(ROOT, wt_dir, base)

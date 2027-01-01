@@ -1157,9 +1157,15 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
         ({"cmd": "python aikit-pele-harness serve.py", "ppid": 2, "etime_s": 600, "cpu_pct": 1.0},
          None, "aikit-pele-harness without alien-harness is not a harness process"),
         # line 121: etime_s >= max_harness_s is inclusive.
-        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 540, "cpu_pct": 1.0},
+        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 960, "cpu_pct": 1.0},
          "stuck", "harness etime==max_harness_s"),
-        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 539, "cpu_pct": 1.0},
+        ({"cmd": "aikit-pele-harness/python -m unittest discover -s tests", "ppid": 2, "etime_s": 359, "cpu_pct": 99.0},
+         None, "complete suite below max_suite_s"),
+        ({"cmd": "aikit-pele-harness/python -m unittest discover -s tests", "ppid": 2, "etime_s": 360, "cpu_pct": 1.0},
+         "stuck test suite", "complete suite at max_suite_s"),
+        ({"cmd": "aikit-pele-harness/python -m unittest discover -s tests", "ppid": 1, "etime_s": 1, "cpu_pct": 1.0},
+         "orphan", "orphaned complete suite"),
+        ({"cmd": self.HARNESS_CMD, "ppid": 2, "etime_s": 959, "cpu_pct": 1.0},
          None, "harness etime below max_harness_s"),
         # loop controllers are never classified.
         ({"cmd": "bash run-pele-improve-loop.sh alien-harness aikit-pele-harness",
@@ -1168,8 +1174,8 @@ class VitalsMonitorWatchdogTests(unittest.TestCase):
     defaults = vm.classify_runaway.__kwdefaults__
     self.assertEqual(
         (defaults["max_pit_worker_s"], defaults["max_cpu_pct"],
-         defaults["max_high_cpu_s"], defaults["max_harness_s"]),
-        (90, 85.0, 45, 540),
+         defaults["max_high_cpu_s"], defaults["max_harness_s"], defaults["max_suite_s"]),
+        (90, 85.0, 45, 960, 360),
         "keyword-only defaults pinned",
     )
     for proc, expect, label in cases:
