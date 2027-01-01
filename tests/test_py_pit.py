@@ -615,6 +615,90 @@ class PyPitTests(unittest.TestCase):
     self.assertEqual(b0["total_calls"], 9)
     self.assertEqual(b0["total_cost_usd"], 0.04)
 
+  def test_run_paired_bench_cache_pct_and_summary_delta_edges(self):
+    # Table of edges that kill the remaining survivors in tools/run_paired_bench.py:
+    #   144 int_const 1->0   cache_pct rounds to 1 decimal (not 0)
+    #   166 int_const 1->0   max(1, len(vals)) zero-division guard for empty arms
+    #   169 compare NotEq->Eq  `rc != 0` counts errors; clean rc=0 rows do not
+    #   175 binop Sub->Add   score_delta is v1 - b0
+    #   177 binop Sub->Add   cost_delta_usd is v1 - b0
+    #   178 compare LtE->Lt  equal totals still satisfy cost_le_baseline
+    import json
+    from unittest import mock
+    import run_paired_bench  # noqa: E402
+
+    class _Proc:
+      def __init__(self, rc):
+        self.returncode = rc
+        self.stderr = ""
+
+    def fake_subproc_run(cmd, **kw):
+      raw = cmd[cmd.index("--out") + 1]
+      Path(raw).write_text(json.dumps({
+          "grade": {"score": 1.0, "checks": {}},
+          "tokens": {"input": 3, "cached": 1, "calls": 1, "output": 0},
+      }), encoding="utf-8")
+      return _Proc(0)
+
+    with mock.patch.object(run_paired_bench.subprocess, "run", fake_subproc_run):
+      row = run_paired_bench._run_one("v1", "beam-mini", "deepseek-chat", 12, "catalog")
+    # 100 * 1 / 3 == 33.333...; round(..., 1) -> 33.3, a 1->0 mutant gives 33.0.
+    self.assertEqual(row["cache_pct"], 33.3)
+
+    # An arm whose rows match no task in the suite keeps tasks=0 and mean 0.0; the
+    # `max(1, len(vals))` guard mutated to `max(0, ...)` raises ZeroDivisionError.
+    empty = run_paired_bench.summarize_paired(
+        [{"arm": "b0", "task": "other", "score": 1.0, "calls": 1, "cost_usd": 0.01, "rc": 0}],
+        ("t1",),
+    )
+    self.assertEqual(empty["arms"]["b0"]["tasks"], 0)
+    self.assertEqual(empty["arms"]["b0"]["mean_score"], 0.0)
+    self.assertIsNone(empty["delta_v1_minus_b0"])
+
+    def _row(arm, task, score=1.0, calls=1, cost=0.01, rc=0, error=None):
+      out = {"arm": arm, "task": task, "score": score, "calls": calls, "cost_usd": cost, "rc": rc}
+      if error is not None:
+        out["error"] = error
+      return out
+
+    # Error counting table: only non-zero rc (or an explicit error) is an error.
+    # t2 is always a clean rc=0 row, t1 carries the varying rc/error.
+    err_table = [
+        # name, b0 t1 rc, v1 t1 rc, v1 t1 error, want b0 errors, want v1 errors
+        ("all_clean", 0, 0, None, 0, 0),
+        ("single_nonzero_rc", 0, 7, None, 0, 1),
+        ("explicit_error_wins", 0, 0, "boom", 0, 1),
+    ]
+    for name, b0_rc, v1_rc, v1_err, want_b0, want_v1 in err_table:
+      rep = run_paired_bench.summarize_paired(
+          [_row("b0", "t1", rc=b0_rc), _row("b0", "t2", rc=0),
+           _row("v1", "t1", rc=v1_rc, error=v1_err), _row("v1", "t2", rc=0)],
+          ("t1", "t2"),
+      )
+      self.assertEqual(rep["arms"]["b0"]["errors"], want_b0, name)
+      self.assertEqual(rep["arms"]["v1"]["errors"], want_v1, name)
+
+    # Delta table: b0/v1 scores and costs are asymmetric so Sub->Add is visible,
+    # and the equal-cost row pins `<=` (an Lt mutant flips it to False).
+    delta_table = [
+        # name, b0 (score, calls, cost), v1 (score, calls, cost),
+        # want score_delta, calls_delta, cost_delta, cost_le, calls_le
+        ("equal_cost_higher_score", (0.5, 4, 0.5), (0.75, 4, 0.5), 0.25, 0, 0.0, True, True),
+        ("strictly_cheaper", (1.0, 6, 0.5), (1.0, 2, 0.25), 0.0, -4, -0.25, True, True),
+        ("strictly_more_expensive", (0.25, 2, 0.25), (0.75, 5, 0.75), 0.5, 3, 0.5, False, False),
+    ]
+    for name, b0_row, v1_row, want_sd, want_cd, want_costd, want_costle, want_callsle in delta_table:
+      rep = run_paired_bench.summarize_paired(
+          [_row("b0", "t1", *b0_row, rc=0), _row("v1", "t1", *v1_row, rc=0)],
+          ("t1",),
+      )
+      d = rep["delta_v1_minus_b0"]
+      self.assertEqual(d["score_delta"], want_sd, name)
+      self.assertEqual(d["calls_delta"], want_cd, name)
+      self.assertEqual(d["cost_delta_usd"], want_costd, name)
+      self.assertIs(d["cost_le_baseline"], want_costle, name)
+      self.assertIs(d["calls_le_baseline"], want_callsle, name)
+
 
 if __name__ == "__main__":
   unittest.main()
