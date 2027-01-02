@@ -138,6 +138,22 @@ class PathEquivalenceNotBasename(unittest.TestCase):
         "Write `output/table.xlsx` with the raw tabulated sensor readings.", "/work")
     self.assertFalse(s_no["xlsx_formulas"])
 
+  def test_submission_dir_deliverables_are_extracted(self):
+    text = (
+        "You are working in `/app/files/frontier__DCBim__p6_002`.\n"
+        "Write `/app/files/frontier__DCBim__p6_002/submission/model.ifc` and `submission/summary.json`."
+    )
+    spec = verify.spec_from_instruction(text, "/app/files")
+    self.assertEqual(
+        spec["files"],
+        [
+            "/app/files/frontier__DCBim__p6_002/submission/model.ifc",
+            "/app/files/frontier__DCBim__p6_002/submission/summary.json",
+        ],
+    )
+    spec_dir = verify.spec_from_instruction("Place deliverables under `submission/`.", "/app/files")
+    self.assertEqual(spec_dir["dirs"], ["/app/files/submission/"])
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -1,0 +1,32 @@
+# Example Stage 2 submission.yaml (for the final Kaggle submission commit)
+#
+# During local dev runs on your own Gemini/DeepSeek key, keep your local
+# `model_api` (e.g. `gemini/gemini-3.5-flash-lite` or `openai-compatible/...`).
+# Right BEFORE creating the final submission commit with `artifacts/`, replace
+# the root `submission.yaml` with one of the official `google-cloud/<id>` models
+# below (and remove `model_base_url`), then run:
+#   uv run python -m kit artifacts ../aikit-pele-harness
+#   uv run python -m kit check ../aikit-pele-harness
+#
+# Available Google-sponsored models (`uv run python -m kit models`):
+#   google-cloud/gemini-4-carbon        google-cloud/gemini-4-neon
+#   google-cloud/gemini-4-hydrogen      google-cloud/gemini-4-argon
+#   google-cloud/gemini-helium          google-cloud/gemini-3.8-flash
+#   google-cloud/gemini-3.1-pro-preview google-cloud/claude-opus-5-5
+#   google-cloud/claude-opus-5-6        google-cloud/claude-sonnet-5-6
+#   google-cloud/gpt-oss-120b           google-cloud/glm-5.2
+#   google-cloud/gemma-4-26b            google-cloud/llama-4-maverick
+
+name: aikit-v1
+model_api: google-cloud/gemini-helium
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  VERIFY: "1"
+  MAX_CALLS: "45"
+  VERIFY_EXTRA: "10"
+  REASONING_EFFORT: "high"
+  MIN_INTERVAL: "1.0"
+  TPM_LIMIT: "1000000"
