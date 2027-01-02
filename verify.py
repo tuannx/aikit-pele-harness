@@ -15,9 +15,9 @@ import posixpath
 import re
 
 EXTS = "zip|md|pdf|xlsx|xls|docx|pptx|csv|json|py|ifc|txt|dxf|dwg|html|png|svg|yaml|yml"
-PATH_RE = re.compile(r"(?<![\w/.-])((?:/|output/)[\w./-]*?\.(?:%s))\b" % EXTS)
+PATH_RE = re.compile(r"(?<![\w/.-])((?:/|output/|submission/)[\w./-]*?\.(?:%s))\b" % EXTS)
 NAME_RE = re.compile(r"`([\w.-]+\.(?:%s))`|\*\*`?([\w.-]+\.(?:%s))`?\*\*" % (EXTS, EXTS))
-OUTDIR_RE = re.compile(r"under `?(/?[\w./-]*output/?)`?")
+OUTDIR_RE = re.compile(r"under `?(/?[\w./-]*(?:output|submission)/?)`?")
 XLSX_FORMULA_RE = re.compile(
     r"\b(?:excel|live|dynamic|spreadsheet)\s+formulas?"
     r"|\buse\s+formulas?\b|\bwith\s+formulas?\b"
@@ -58,7 +58,7 @@ def spec_from_instruction(text: str, workdir: str) -> dict:
   abs_files, rel_files, dirs = [], [], []
   for p in PATH_RE.findall(text):
     p = p.rstrip(".")
-    if "/output/" in "/" + p or p.startswith("output/"):
+    if "/output/" in "/" + p or "/submission/" in "/" + p:
       (abs_files if p.startswith("/") else rel_files).append(p)
   # A relative `output/...` names the same deliverable as an absolute path that
   # ends with it (the instruction's "You are working in <task dir>" folder).
